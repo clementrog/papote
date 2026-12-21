@@ -1,0 +1,345 @@
+/*
+ * Notch overlay (macOS). The recording overlay drawn as part of the notch: the
+ * camera housing gets wider on a MacBook display, and a tab the height of the
+ * menu bar grows out of the top edge on a screen without one.
+ *
+ * Always black, whatever the theme: it has to read as hardware. It moves like
+ * the Dynamic Island: the shape grows in width and height together on a
+ * spring, a little past its size before it settles, and its content comes
+ * into focus (blur, scale, opacity) just after. Sizes are set inline by
+ * NotchOverlay.tsx; this file owns the look and the timing.
+ *
+ * The three curves are damped springs sampled into `linear()`:
+ *   open   response 0.42 s, damping 0.62  (about 8% past the target)
+ *   panel  response 0.45 s, damping 0.76  (about 2.5% past)
+ *   close  response 0.30 s, damping 0.92  (no overshoot)
+ */
+.nx-stage {
+  /* prettier-ignore */
+  --nx-spring-open: linear(0, 0.0244, 0.0882, 0.1785, 0.2846, 0.3974, 0.5101, 0.6175, 0.7158, 0.8028, 0.8772, 0.9387, 0.9877, 1.0251, 1.0519, 1.0696, 1.0796, 1.0834, 1.0824, 1.0777, 1.0707, 1.0621, 1.0527, 1.0433, 1.0341, 1.0257, 1.0182, 1.0117, 1.0063, 1.002, 0.9986, 0.9962, 0.9945, 0.9935, 0.9931, 0.9931, 0.9934, 0.9939, 0.9946, 0.9954, 0.9962, 0.997, 0.9977, 0.9983, 0.9989, 0.9994, 0.9998, 1.0001, 1);
+  /* prettier-ignore */
+  --nx-spring-panel: linear(0, 0.0163, 0.059, 0.1203, 0.1936, 0.2736, 0.3562, 0.4381, 0.517, 0.5912, 0.6595, 0.7213, 0.7763, 0.8245, 0.8661, 0.9014, 0.931, 0.9553, 0.9749, 0.9904, 1.0024, 1.0112, 1.0175, 1.0217, 1.0242, 1.0252, 1.0253, 1.0245, 1.0232, 1.0215, 1.0195, 1.0174, 1.0154, 1.0133, 1.0114, 1.0095, 1.0079, 1.0064, 1.0051, 1.0039, 1.003, 1.0021, 1.0014, 1.0009, 1.0004, 1.0001, 0.9998, 0.9996, 1);
+  /* prettier-ignore */
+  --nx-spring-close: linear(0, 0.0111, 0.0404, 0.0828, 0.134, 0.1908, 0.2505, 0.3113, 0.3714, 0.4298, 0.4858, 0.5386, 0.588, 0.6338, 0.6759, 0.7144, 0.7493, 0.7808, 0.8091, 0.8343, 0.8568, 0.8766, 0.8942, 0.9095, 0.923, 0.9347, 0.9449, 0.9537, 0.9613, 0.9678, 0.9734, 0.9781, 0.9821, 0.9855, 0.9884, 0.9907, 0.9927, 0.9944, 0.9957, 0.9968, 0.9977, 0.9984, 0.999, 0.9995, 0.9998, 1);
+  position: fixed;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start; /* flush with the top edge of the screen */
+  pointer-events: none; /* the window is click-through; nothing here is a target */
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.nx-card {
+  position: relative;
+  flex: none;
+  background: #000;
+  border-radius: 0 0 var(--nx-radius) var(--nx-radius);
+  /* Closing: shrinks back to where it came from, no bounce. */
+  transition:
+    width 360ms var(--nx-spring-close),
+    height 360ms var(--nx-spring-close),
+    border-radius 360ms var(--nx-spring-close);
+}
+/* Opening: width and height grow together on one spring. Most of the way in
+   about 180 ms, a little past the size, settled by half a second. */
+.nx-card.open {
+  transition:
+    width 745ms var(--nx-spring-open),
+    height 745ms var(--nx-spring-open),
+    border-radius 745ms var(--nx-spring-open);
+}
+/* Stretching into the panel (live text, problem sentence): the same move with
+   a firmer spring, so a reading surface barely overshoots. */
+.nx-card.open.panel {
+  transition:
+    width 650ms var(--nx-spring-panel),
+    height 650ms var(--nx-spring-panel),
+    border-radius 650ms var(--nx-spring-panel);
+}
+
+/* Shoulders: the small concave curves where the shape meets the top edge.
+   `max-height` keeps them inside a tab that is still coming down. */
+.nx-card::before,
+.nx-card::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  width: 6px;
+  height: 6px;
+  max-height: 100%;
+}
+.nx-card::before {
+  left: -6px;
+  background: radial-gradient(circle at 0 100%, transparent 5.5px, #000 6px);
+}
+.nx-card::after {
+  right: -6px;
+  background: radial-gradient(circle at 100% 100%, transparent 5.5px, #000 6px);
+}
+
+/* Everything inside is clipped by the shape, so content is laid out at its
+   final size and place and the growing card simply reveals it. */
+.nx-clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+/* Top row: dot | camera housing | bars. Centered as a fixed-width group, so
+   the dot and the bars keep their place while the card grows around them. */
+.nx-top {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  height: var(--nx-top-h);
+  display: flex;
+  align-items: center;
+}
+.nx-ear {
+  position: relative;
+  flex: none;
+  width: 46px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* Leaving: out of focus and gone while the shape is already closing. */
+  opacity: 0;
+  filter: blur(4px);
+  transform: scale(0.8);
+  transition:
+    opacity 90ms linear,
+    filter 90ms linear,
+    transform 90ms ease-in;
+}
+.nx-housing {
+  flex: none;
+  width: var(--nx-housing-w);
+  height: 100%;
+}
+/* Without a housing the dot and the bars sit together, 12 pt apart. */
+.nx-card:not(.has-housing) .nx-ear-l {
+  width: 7px;
+}
+.nx-card:not(.has-housing) .nx-housing {
+  width: 12px;
+}
+.nx-card:not(.has-housing) .nx-ear-r {
+  width: 27px;
+}
+/* Arriving: comes into focus just after the shape has made room. */
+.nx-card.open .nx-ear {
+  opacity: 1;
+  filter: blur(0);
+  transform: none;
+  transition:
+    opacity 160ms ease-out 70ms,
+    filter 220ms ease-out 70ms,
+    transform 650ms var(--nx-spring-panel) 70ms;
+}
+.nx-card.open[data-mode="problem"] .nx-ear {
+  opacity: 0;
+  filter: blur(4px);
+  transition:
+    opacity 100ms linear,
+    filter 100ms linear;
+}
+
+/* Dot: gray until the microphone delivers, then steady orange for the whole
+   capture. No glow, no pulse. */
+.nx-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 35%);
+  transition:
+    background-color 120ms linear,
+    opacity 160ms linear;
+}
+.nx-card[data-mode="recording"] .nx-dot {
+  background: #ff9f0a;
+}
+/* Capture has stopped: the orange goes and the spinner takes its place. */
+.nx-card[data-mode="working"] .nx-dot {
+  opacity: 0;
+}
+.nx-spinner {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: #fff;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  opacity: 0;
+  transition: opacity 160ms linear;
+}
+.nx-card[data-mode="working"] .nx-spinner {
+  opacity: 1;
+  animation: nx-spin 0.8s steps(8) infinite;
+}
+@keyframes nx-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* Bars: the level, and nothing else. Heights are smoothed in JS (fast rise,
+   slower fall); the short transition only bridges two level events. */
+.nx-bars {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+}
+.nx-bars i {
+  display: block;
+  width: 3px;
+  min-height: 3px;
+  max-height: 16px;
+  border-radius: 1.5px;
+  background: #fff;
+  transition:
+    height 33ms linear,
+    background-color 120ms linear;
+}
+/* Gray and still while arming; flat again once capture has stopped. */
+.nx-card[data-mode="arming"] .nx-bars i,
+.nx-card[data-mode="working"] .nx-bars i,
+.nx-card[data-mode="problem"] .nx-bars i {
+  height: 3px !important;
+  background: rgb(255 255 255 / 35%);
+}
+.nx-card[data-mode="working"] .nx-bars i {
+  transition:
+    height 220ms ease-out,
+    background-color 220ms linear;
+}
+
+/* Timer: only with live text, at the right end of the top row. */
+.nx-timer {
+  position: absolute;
+  top: 0;
+  right: 16px;
+  height: var(--nx-top-h);
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 60%);
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  filter: blur(4px);
+  transition:
+    opacity 90ms linear,
+    filter 90ms linear;
+}
+.nx-card.open.live[data-mode="recording"] .nx-timer {
+  opacity: 1;
+  filter: blur(0);
+  transition:
+    opacity 160ms ease-out 180ms,
+    filter 220ms ease-out 180ms;
+}
+
+/* Live text: three fixed lines, laid out at the panel's final width. */
+.nx-text {
+  position: absolute;
+  top: calc(var(--nx-top-h) + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: calc(var(--nx-panel-w) - 36px);
+  height: 63px;
+  overflow: hidden;
+  opacity: 0;
+  filter: blur(6px);
+  transition:
+    opacity 90ms linear,
+    filter 90ms linear;
+}
+.nx-card.open.live .nx-text {
+  opacity: 1;
+  filter: blur(0);
+  transition:
+    opacity 200ms ease-out 100ms,
+    filter 260ms ease-out 100ms;
+}
+.nx-text p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 21px;
+  letter-spacing: -0.01em;
+  color: rgb(255 255 255 / 92%);
+  /* Overflow scrolls one whole line at a time. */
+  transition: transform 160ms ease-out;
+}
+.nx-text .tentative {
+  color: rgb(255 255 255 / 62%);
+}
+
+/* Problem sentence: under the housing on a MacBook display, in the tab itself
+   on a screen without one. */
+.nx-problem {
+  position: absolute;
+  top: calc((var(--nx-top-h) - 20px) / 2);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 384px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 20px;
+  color: rgb(255 255 255 / 92%);
+  opacity: 0;
+  filter: blur(6px);
+  transition:
+    opacity 90ms linear,
+    filter 90ms linear;
+}
+.nx-card.has-housing .nx-problem {
+  top: calc(var(--nx-top-h) + 4px);
+  max-width: calc(var(--nx-panel-w) - 36px);
+}
+.nx-card.open[data-mode="problem"] .nx-problem {
+  opacity: 1;
+  filter: blur(0);
+  transition:
+    opacity 200ms ease-out 120ms,
+    filter 260ms ease-out 120ms;
+}
+
+/* Reduce Motion: no spatial movement, no blur. The shape appears and leaves at
+   its final size with a 100 ms fade. Bars and spinner stay, they carry
+   information. */
+@media (prefers-reduced-motion: reduce) {
+  .nx-card {
+    opacity: 0;
+    transition:
+      opacity 100ms linear,
+      width 0s linear 100ms,
+      height 0s linear 100ms,
+      border-radius 0s linear 100ms;
+  }
+  .nx-card.open,
+  .nx-card.open.panel {
+    opacity: 1;
+    transition: opacity 100ms linear;
+  }
+  .nx-text p {
+    transition: none;
+  }
+  .nx-ear,
+  .nx-timer,
+  .nx-text,
+  .nx-problem {
+    filter: none !important;
+  }
+  .nx-ear {
+    transform: none !important;
+  }
+}

@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Nepodařilo se nastavit zkratku: {{error}}"
+          "set": "Nepodařilo se nastavit zkratku: {{error}}",
+          "stop": "Nepodařilo se zastavit snímání zkratky: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Vytvořit prompt",
         "cancel": "Zrušit",
         "selectToEdit": "Vyberte výše prompt, abyste zobrazili a upravili jeho podrobnosti.",
-        "createFirst": "Klikněte nahoře na 'Vytvořit nový prompt' a vytvořte svůj první prompt pro následné zpracování."
+        "createFirst": "Klikněte nahoře na 'Vytvořit nový prompt' a vytvořte svůj první prompt pro následné zpracování.",
+        "previewBeforePaste": "Před vložením zkontrolovat v okně náhledu"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "Jak to vyřešit",
     "recorderBlocked": "Zkratky teď nelze nahrát — Secure Input v macOS blokuje události kláves. Nejprve vyřešte upozornění na Secure Input.",
     "dismiss": "Zavřít"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

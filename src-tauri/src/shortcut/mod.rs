@@ -16,7 +16,6 @@ pub mod tauri_impl;
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -41,17 +40,33 @@ pub fn init_shortcuts(app: &AppHandle) {
             tauri_impl::init_shortcuts(app);
         }
         KeyboardImplementation::HandyKeys => {
-            if let Err(e) = handy_keys::init_shortcuts(app) {
-                error!("Failed to initialize handy-keys shortcuts: {}", e);
-                // Fall back to Tauri implementation and persist this fallback
-                warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
+            match handy_keys::init_shortcuts(app) {
+                Ok(()) => {}
+                // Unknown hook state: a bring-up/registration thread may hold a
+                // live tap. Persisting Tauri here would recreate the exact lie —
+                // "settings say Tauri while a HandyKeys hook may still exist". So
+                // leave the setting on HandyKeys, start NO Tauri shortcuts, and
+                // require a restart. (Next launch retries HandyKeys; if its hook
+                // creation fails cleanly then, it falls back via the arm below.)
+                Err(e) if e.is_unknown() => {
+                    error!(
+                        "HandyKeys hook state is unknown at startup: {} — \
+                         leaving setting on HandyKeys; restart required.",
+                        e.message()
+                    );
+                }
+                // Clean failure: hook provably absent. Safe to fall back to Tauri
+                // and persist it so we don't retry HandyKeys every launch.
+                Err(e) => {
+                    error!("Failed to initialize handy-keys shortcuts: {}", e.message());
+                    warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
 
-                // Update settings to persist the fallback so we don't retry HandyKeys on next launch
-                let mut settings = settings::get_settings(app);
-                settings.keyboard_implementation = KeyboardImplementation::Tauri;
-                settings::write_settings(app, settings);
+                    let mut settings = settings::get_settings(app);
+                    settings.keyboard_implementation = KeyboardImplementation::Tauri;
+                    settings::write_settings(app, settings);
 
-                tauri_impl::init_shortcuts(app);
+                    tauri_impl::init_shortcuts(app);
+                }
             }
         }
         KeyboardImplementation::None => {
@@ -60,81 +75,69 @@ pub fn init_shortcuts(app: &AppHandle) {
     }
 }
 
-/// Whether the recording lifecycle currently wants the cancel shortcut.
-/// Written synchronously by start/stop, so it always holds the latest request.
-static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the cancel shortcut is actually registered with the backend.
-/// The lock also serializes reconciliation passes.
-#[cfg(not(target_os = "linux"))]
-static CANCEL_REGISTERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-
 /// Register the cancel shortcut (called when recording starts)
 pub fn register_cancel_shortcut(app: &AppHandle) {
     // Track recording lifecycle independently of the current implementation so
     // switching implementations mid-recording cannot leave stale fallback state.
     crate::secure_input::register_cancel_fallback(app);
 
-    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
-    schedule_cancel_reconcile(app);
+    // Each backend orders its own register/unregister tasks (a very short
+    // recording can see its unregister run before its register).
+    let settings = get_settings(app);
+    match settings.keyboard_implementation {
+        KeyboardImplementation::Tauri => tauri_impl::register_cancel_shortcut(app),
+        KeyboardImplementation::HandyKeys => handy_keys::register_cancel_shortcut(app),
+        KeyboardImplementation::None => {}
+    }
 }
 
 /// Unregister the cancel shortcut (called when recording stops)
 pub fn unregister_cancel_shortcut(app: &AppHandle) {
     crate::secure_input::unregister_cancel_fallback(app);
 
-    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
-    schedule_cancel_reconcile(app);
-}
-
-/// Apply the requested cancel state off the calling thread. Start and stop run
-/// on the shortcut handler thread, which must not block on registration, so the
-/// work is spawned. Spawned tasks may run in any order (a very short recording
-/// can see its unregister task run before its register task), so each pass
-/// applies the latest request instead of the action that scheduled it.
-fn schedule_cancel_reconcile(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        reconcile_cancel_shortcut(&app);
-    });
-}
-
-fn reconcile_cancel_shortcut(app: &AppHandle) {
-    // Cancel shortcut is disabled on Linux due to instability with dynamic shortcut registration
-    #[cfg(target_os = "linux")]
-    {
-        let _ = app;
-        return;
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-        let requested = CANCEL_REQUESTED.load(Ordering::SeqCst);
-        if requested == *registered {
-            return;
-        }
-
-        let Some(cancel_binding) = get_settings(app).bindings.get("cancel").cloned() else {
-            return;
-        };
-
-        if requested {
-            match register_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = true,
-                Err(e) => error!("Failed to register cancel shortcut: {}", e),
-            }
-        } else {
-            match unregister_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = false,
-                Err(e) => error!("Failed to unregister cancel shortcut: {}", e),
-            }
-        }
+    let settings = get_settings(app);
+    match settings.keyboard_implementation {
+        KeyboardImplementation::Tauri => tauri_impl::unregister_cancel_shortcut(app),
+        KeyboardImplementation::HandyKeys => handy_keys::unregister_cancel_shortcut(app),
+        KeyboardImplementation::None => {}
     }
 }
 
-/// Register a shortcut using the appropriate implementation
+/// Like [`unregister_cancel_shortcut`], but the Tauri removal is done before
+/// returning. Used when a dictation's pipeline lets go of cancel: the next
+/// recording may register it again right after, and an asynchronous removal
+/// could land after that registration and take it away. Must not be called
+/// from inside a shortcut callback (the reason the async variant exists).
+pub fn unregister_cancel_shortcut_now(app: &AppHandle) {
+    crate::secure_input::unregister_cancel_fallback(app);
+
+    let settings = get_settings(app);
+    match settings.keyboard_implementation {
+        KeyboardImplementation::Tauri => {
+            if let Err(e) = tauri_impl::cleanup_active_cancel(app) {
+                debug!("Cancel shortcut removal: {}", e);
+            }
+        }
+        KeyboardImplementation::HandyKeys => handy_keys::unregister_cancel_shortcut(app),
+        KeyboardImplementation::None => {}
+    }
+}
+
+/// Register a shortcut using the appropriate implementation.
+///
+/// An empty `current_binding` is the valid "intentionally unbound" state (e.g.
+/// the user drives the action via the CLI). Both backends' parsers reject `""`,
+/// so this is the single chokepoint that turns it into a clean no-op — covering
+/// the dynamic callers (`resume_binding`, `change_post_process_enabled_setting`,
+/// `change_binding`) as well as the init/switch paths.
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding.current_binding.trim().is_empty() {
+        info!(
+            "Shortcut '{}' is unbound; skipping registration",
+            binding.id
+        );
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
@@ -143,8 +146,14 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
     }
 }
 
-/// Unregister a shortcut using the appropriate implementation
+/// Unregister a shortcut using the appropriate implementation.
+///
+/// An unbound (`""`) shortcut was never registered, so unregistering it is a
+/// no-op — short-circuited here for the same reason as [`register_shortcut`].
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding.current_binding.trim().is_empty() {
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
@@ -171,11 +180,6 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    // Reject empty bindings — every shortcut should have a value
-    if binding.trim().is_empty() {
-        return Err("Binding cannot be empty".to_string());
-    }
-
     let mut settings = settings::get_settings(&app);
 
     // Get the binding to modify, or create it from defaults if it doesn't exist
@@ -219,6 +223,36 @@ pub fn change_binding(
                 error: None,
             });
         }
+    }
+
+    // An empty value means "clear this shortcut to unbound" — a first-class
+    // state (the user drives the action via the CLI). Unregister whatever was
+    // bound and persist the empty binding; skip validation/registration, which
+    // both reject "". (cancel is handled by its own branch above.)
+    if binding.trim().is_empty() {
+        // Only report "unbound" if the old shortcut was actually removed.
+        // (unregister is a benign no-op when it was already unbound — the
+        // dispatcher short-circuits "" to Ok.) If removal failed — e.g. the
+        // HandyKeys manager is unhealthy — the old hotkey may still be live, so
+        // do NOT persist "" and claim success: that would lie to the UI.
+        if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
+            let error_msg = format!(
+                "Couldn't clear '{}': the existing shortcut could not be removed ({}). \
+                 It may still be active.",
+                id, e
+            );
+            error!("change_binding clear error: {}", error_msg);
+            return Err(error_msg);
+        }
+        let mut cleared = binding_to_modify;
+        cleared.current_binding = String::new();
+        settings.bindings.insert(id, cleared.clone());
+        settings::write_settings(&app, settings);
+        return Ok(BindingResponse {
+            success: true,
+            binding: Some(cleared),
+            error: None,
+        });
     }
 
     // Unregister the existing binding
@@ -376,8 +410,44 @@ pub fn change_keyboard_implementation_setting(
         current_impl, new_impl
     );
 
-    // Unregister all shortcuts from the current implementation
-    unregister_all_shortcuts(&app, current_impl);
+    // Tear down the current implementation.
+    if current_impl == KeyboardImplementation::HandyKeys {
+        // Do NOT per-shortcut unregister here: each unregister round-trips
+        // through the manager thread and blocks on its reply, so if that thread
+        // is wedged the "escape hatch" wedges with it. Dropping the manager via
+        // shutdown() removes the session-wide event tap *and* every registration
+        // at once, with a bounded join. If teardown can't be confirmed, abort the
+        // switch and tell the user to restart rather than persisting "tauri"
+        // while the tap is potentially still intercepting input.
+        if let Some(state) = app.try_state::<handy_keys::HandyKeysState>() {
+            if let Err(e) = state.shutdown() {
+                error!(
+                    "Failed to tear down HandyKeys event tap during switch: {}",
+                    e
+                );
+                return Err(format!(
+                    "Could not safely stop the HandyKeys keyboard hook: {} \
+                     Please restart the app to ensure the system-wide event tap is \
+                     removed before relying on the switch.",
+                    e
+                ));
+            }
+        }
+    } else {
+        unregister_all_shortcuts(&app, current_impl);
+        // Leaving Tauri: also drop any active dynamic cancel shortcut. It lives
+        // in CANCEL_STATE (skipped by unregister_all_shortcuts), so if a
+        // recording is in progress its cancel would otherwise stay registered —
+        // stop would dispatch to the new backend and never remove it. A failure
+        // here is non-fatal (a stale Carbon hotkey, not the event-tap hazard,
+        // and cleared on next stop/restart) but worth surfacing.
+        if let Err(e) = tauri_impl::cleanup_active_cancel(&app) {
+            warn!(
+                "Could not remove active Tauri cancel shortcut during switch: {}",
+                e
+            );
+        }
+    }
 
     // Update the setting
     let mut settings = settings::get_settings(&app);
@@ -390,19 +460,70 @@ pub fn change_keyboard_implementation_setting(
         crate::secure_input::reconcile_fallback(&app);
     }
 
-    // Initialize new implementation if needed (HandyKeys needs state)
-    if new_impl == KeyboardImplementation::HandyKeys && initialize_handy_keys_with_rollback(&app)? {
-        // Shortcuts already registered during init.
-        crate::secure_input::reconcile_fallback(&app);
-        return Ok(ImplementationChangeResult {
-            success: true,
-            reset_bindings: vec![],
-        });
+    // Bring up the new implementation's state if it needs any (HandyKeys owns a
+    // manager thread). This only ensures the manager is *running* — it does not
+    // register bindings, so the validated registration pass below applies to
+    // both backends uniformly and catches bindings invalid for the new one.
+    //
+    // A bring-up failure is classified: `Failed` means the hook provably does
+    // not exist (clean → fall back to Tauri); `Unknown` means the tap may still
+    // be live (do NOT claim a clean Tauri backend — leave the setting on
+    // HandyKeys and tell the user to restart).
+    if new_impl == KeyboardImplementation::HandyKeys {
+        if let Err(e) = ensure_handy_keys_running(&app) {
+            if e.is_unknown() {
+                error!("HandyKeys bring-up left hook state unknown: {}", e);
+                return Err(format!(
+                    "{} The keyboard backend setting was left on HandyKeys because \
+                     the hook state is unknown.",
+                    e.message()
+                ));
+            }
+            error!(
+                "HandyKeys bring-up failed cleanly ({}); rolling back to Tauri",
+                e
+            );
+            rollback_to_tauri(&app);
+            return Err(format!(
+                "Failed to start HandyKeys: {}. Reverted to Tauri.",
+                e.message()
+            ));
+        }
     }
 
     // Register all shortcuts with new implementation, resetting invalid ones
     let reset_bindings = register_all_shortcuts_for_implementation(&app, new_impl);
     crate::secure_input::reconcile_fallback(&app);
+
+    // If the registration pass changed the manager's health, react honestly:
+    //   Running  → fine, switch is clean.
+    //   Stopped  → manager confirmed gone (e.g. send failed); no tap → fall back.
+    //   Unknown  → a round-trip timed out; tap may still be live → restart only.
+    if new_impl == KeyboardImplementation::HandyKeys {
+        match app
+            .try_state::<handy_keys::HandyKeysState>()
+            .map(|state| state.health())
+        {
+            Some(handy_keys::HookHealth::Running) => { /* clean */ }
+            Some(handy_keys::HookHealth::Stopped) | None => {
+                error!("HandyKeys manager stopped during registration; rolling back to Tauri");
+                rollback_to_tauri(&app);
+                return Err(
+                    "HandyKeys stopped while registering shortcuts. Reverted to Tauri.".to_string(),
+                );
+            }
+            Some(handy_keys::HookHealth::Unknown) => {
+                error!(
+                    "HandyKeys hook state unknown after registration; setting left on HandyKeys"
+                );
+                return Err(
+                    "HandyKeys stopped responding while registering shortcuts and the \
+                     keyboard hook state is unknown. Please restart the app."
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     // Emit event to notify frontend of the change
     let _ = app.emit(
@@ -517,6 +638,17 @@ fn register_all_shortcuts_for_implementation(
             .cloned()
             .unwrap_or_else(|| default_binding.clone());
 
+        // Preserve an intentionally-unbound shortcut across a backend switch.
+        // Without this, the validation below would reject "" and reset it to
+        // the default hotkey — silently re-binding an action the user cleared.
+        if binding.current_binding.trim().is_empty() {
+            info!(
+                "Shortcut '{}' is unbound; leaving it unbound after switch",
+                id
+            );
+            continue;
+        }
+
         // Validate the shortcut for the target implementation
         if let Err(e) =
             validate_shortcut_for_implementation(&binding.current_binding, implementation)
@@ -557,28 +689,34 @@ fn register_all_shortcuts_for_implementation(
     reset_bindings
 }
 
-/// Initialize HandyKeys if not already initialized, with rollback on failure
-fn initialize_handy_keys_with_rollback(app: &AppHandle) -> Result<bool, String> {
-    if app.try_state::<handy_keys::HandyKeysState>().is_some() {
-        return Ok(false); // Already initialized, caller should continue
+/// Ensure the HandyKeys manager thread is running (but do NOT register
+/// bindings — the caller runs the validated registration pass afterwards).
+///
+/// Covers BOTH the existing-state restart and the first-time init. Does NOT roll
+/// back here: it returns the classified [`handy_keys::BringUpError`] so the
+/// caller can decide — a clean `Failed` warrants a Tauri fallback, while an
+/// `Unknown` (tap maybe still live) must not be presented as a clean backend.
+fn ensure_handy_keys_running(app: &AppHandle) -> Result<(), handy_keys::BringUpError> {
+    // State persists in Tauri's managed state across switches and may have been
+    // shut down when we last left HandyKeys. Restart the manager thread
+    // (re-creating the event tap) if so; otherwise create it fresh.
+    if let Some(state) = app.try_state::<handy_keys::HandyKeysState>() {
+        state.restart(app)
+    } else {
+        handy_keys::init_state_only(app)
     }
+}
 
-    if let Err(e) = handy_keys::init_shortcuts(app) {
-        error!("Failed to initialize HandyKeys: {}", e);
-        // Rollback to Tauri
-        let mut settings = settings::get_settings(app);
-        settings.keyboard_implementation = KeyboardImplementation::Tauri;
-        settings::write_settings(app, settings);
-        crate::secure_input::reconcile_fallback(app);
-        tauri_impl::init_shortcuts(app);
-        return Err(format!(
-            "Failed to initialize HandyKeys: {}. Reverted to Tauri.",
-            e
-        ));
-    }
-
-    // init_shortcuts already registered shortcuts
-    Ok(true)
+/// Persist Tauri as the backend and (re)register Tauri shortcuts, so the user is
+/// never left with no working keyboard backend. Only safe to call when the
+/// HandyKeys hook is confirmed gone (`Failed`/`Stopped`), never when its state
+/// is `Unknown` — see the callers in `change_keyboard_implementation_setting`.
+fn rollback_to_tauri(app: &AppHandle) {
+    let mut settings = settings::get_settings(app);
+    settings.keyboard_implementation = KeyboardImplementation::Tauri;
+    settings::write_settings(app, settings);
+    crate::secure_input::reconcile_fallback(app);
+    tauri_impl::init_shortcuts(app);
 }
 
 // ============================================================================
@@ -738,6 +876,7 @@ pub fn change_overlay_position_setting(app: AppHandle, position: String) -> Resu
         // onto Bottom rather than warn.
         "none" | "bottom" => OverlayPosition::Bottom,
         "top" => OverlayPosition::Top,
+        "notch" => OverlayPosition::Notch,
         other => {
             warn!("Invalid overlay position '{}', defaulting to bottom", other);
             OverlayPosition::Bottom
@@ -915,6 +1054,11 @@ pub fn change_whats_new_last_seen_version_setting(
 #[specta::specta]
 pub fn update_custom_words(app: AppHandle, words: Vec<String>) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
+    crate::vocabulary::remember_deletions(
+        &settings.custom_words,
+        &words,
+        &mut settings.vocabulary_exclusions,
+    );
     settings.custom_words = words;
     settings::write_settings(&app, settings);
     Ok(())
@@ -1260,6 +1404,8 @@ pub fn add_post_process_prompt(
         id: id.clone(),
         name,
         prompt,
+        preview_before_paste: false,
+        rewrite_triggers: Vec::new(),
     };
 
     settings.post_process_prompts.push(new_prompt.clone());
@@ -1275,6 +1421,7 @@ pub fn update_post_process_prompt(
     id: String,
     name: String,
     prompt: String,
+    preview_before_paste: bool,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
 
@@ -1285,6 +1432,7 @@ pub fn update_post_process_prompt(
     {
         existing_prompt.name = name;
         existing_prompt.prompt = prompt;
+        existing_prompt.preview_before_paste = preview_before_paste;
         settings::write_settings(&app, settings);
         Ok(())
     } else {
@@ -1391,6 +1539,47 @@ pub fn change_mute_while_recording_setting(app: AppHandle, enabled: bool) -> Res
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_lower_volume_instead_of_mute_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.lower_volume_instead_of_mute = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_pause_media_while_recording_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.pause_media_while_recording = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+/// Whether the browser can be paused while recording: "granted", "denied",
+/// "not_determined", "unknown" or "unsupported". Pausing a browser needs the
+/// macOS System Audio Recording consent, to hear that the pause worked.
+#[tauri::command]
+#[specta::specta]
+pub fn get_browser_pause_permission() -> String {
+    crate::dictation_environment::browser_pause_permission().to_string()
+}
+
+/// Shows the macOS System Audio Recording prompt, from a click in settings
+/// (never during a dictation). Returns whether the prompt was shown.
+#[tauri::command]
+#[specta::specta]
+pub fn request_browser_pause_permission() -> bool {
+    crate::dictation_environment::request_browser_pause_permission()
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn change_append_trailing_space_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.append_trailing_space = enabled;
@@ -1447,6 +1636,27 @@ pub async fn change_vad_backend_setting(app: AppHandle, backend: VadBackend) -> 
     let mut current_settings = settings::get_settings(&app);
     current_settings.vad_backend = backend;
     settings::write_settings(&app, current_settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_spoken_formatting_enabled_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.spoken_formatting_enabled = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_spoken_symbols_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.spoken_symbols_enabled = enabled;
+    settings::write_settings(&app, settings);
     Ok(())
 }
 

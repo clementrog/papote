@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Tastenkürzel konnte nicht gesetzt werden: {{error}}"
+          "set": "Tastenkürzel konnte nicht gesetzt werden: {{error}}",
+          "stop": "Tastenkürzel-Aufzeichnung konnte nicht beendet werden: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Prompt erstellen",
         "cancel": "Abbrechen",
         "selectToEdit": "Wähle oben einen Prompt aus, um dessen Details anzuzeigen und zu bearbeiten.",
-        "createFirst": "Klicke oben auf 'Neuen Prompt erstellen', um deinen ersten Nachbearbeitungs-Prompt zu erstellen."
+        "createFirst": "Klicke oben auf 'Neuen Prompt erstellen', um deinen ersten Nachbearbeitungs-Prompt zu erstellen.",
+        "previewBeforePaste": "Vor dem Einfügen in einem Vorschaufenster prüfen"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "So behebst du das",
     "recorderBlocked": "Tastenkürzel können gerade nicht aufgezeichnet werden — macOS Secure Input blockiert Tastenereignisse. Behebe zuerst die Secure-Input-Warnung.",
     "dismiss": "Ausblenden"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

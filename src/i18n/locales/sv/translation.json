@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Misslyckades med att ställa in kortkommando: {{error}}"
+          "set": "Misslyckades med att ställa in kortkommando: {{error}}",
+          "stop": "Det gick inte att stoppa genvägsinspelningen: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Skapa prompt",
         "cancel": "Avbryt",
         "selectToEdit": "Välj en prompt ovan för att visa och redigera dess detaljer.",
-        "createFirst": "Klicka på 'Skapa ny prompt' ovan för att skapa din första prompt för efterbearbetning."
+        "createFirst": "Klicka på 'Skapa ny prompt' ovan för att skapa din första prompt för efterbearbetning.",
+        "previewBeforePaste": "Granska i ett förhandsgranskningsfönster innan du klistrar in"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "Så här löser du det",
     "recorderBlocked": "Det går inte att spela in kortkommandon just nu — macOS Secure Input blockerar tangenthändelser. Lös varningen om Secure Input först.",
     "dismiss": "Avfärda"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

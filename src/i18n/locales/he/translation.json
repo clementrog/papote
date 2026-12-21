@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "הגדרת קיצור הדרך נכשלה: {{error}}"
+          "set": "הגדרת קיצור הדרך נכשלה: {{error}}",
+          "stop": "לא ניתן היה לעצור את לכידת קיצור הדרך: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "צור פרומפט",
         "cancel": "ביטול",
         "selectToEdit": "בחר פרומפט למעלה כדי לצפות בפרטים שלו ולערוך אותם.",
-        "createFirst": "לחץ על 'צור פרומפט חדש' למעלה כדי ליצור את פרומפט העיבוד הראשון שלך."
+        "createFirst": "לחץ על 'צור פרומפט חדש' למעלה כדי ליצור את פרומפט העיבוד הראשון שלך.",
+        "previewBeforePaste": "בדיקה בחלון תצוגה מקדימה לפני ההדבקה"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "איך לתקן את זה",
     "recorderBlocked": "לא ניתן להקליט קיצורים כרגע — Secure Input של macOS חוסם אירועי מקשים. פתור תחילה את אזהרת Secure Input.",
     "dismiss": "התעלם"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Errore nella configurazione della scorciatoia: {{error}}"
+          "set": "Errore nella configurazione della scorciatoia: {{error}}",
+          "stop": "Impossibile interrompere l'acquisizione della scorciatoia: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Crea Prompt",
         "cancel": "Annulla",
         "selectToEdit": "Scegli un prompt qui sopra per visualizzare o modificare i dettagli.",
-        "createFirst": "Clicca 'Crea un nuovo prompt' qui sopra per creare il tuo primo prompt di post-elaborazione."
+        "createFirst": "Clicca 'Crea un nuovo prompt' qui sopra per creare il tuo primo prompt di post-elaborazione.",
+        "previewBeforePaste": "Rivedi in una finestra di anteprima prima di incollare"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "Come risolvere",
     "recorderBlocked": "Non è possibile registrare scorciatoie in questo momento: Secure Input di macOS sta bloccando gli eventi dei tasti. Risolvi prima l'avviso di Secure Input.",
     "dismiss": "Ignora"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

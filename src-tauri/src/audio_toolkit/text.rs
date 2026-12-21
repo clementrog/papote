@@ -1,3 +1,4 @@
+use super::filler_words::Filler;
 use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -287,7 +288,8 @@ pub enum OutputLanguageEvidence {
 }
 
 impl OutputLanguageEvidence {
-    pub(crate) fn language(&self) -> Option<&str> {
+    /// The output language this evidence names, if any.
+    pub fn language(&self) -> Option<&str> {
         match self {
             Self::UserSelected(language)
             | Self::ModelConstrained(language)
@@ -316,9 +318,9 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
     let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
-        "en" => &["um", "ah", "eh"],
+        "en" => &["um", "ah", "eh", "erm", "er"],
         "de" => &["äh", "ähm"],
-        "fr" => &["euh"],
+        "fr" => &["euh", "heu", "hum"],
         _ => &[],
     }
 }
@@ -364,49 +366,6 @@ fn collapse_stutters(text: &str) -> String {
     result.join(" ")
 }
 
-/// Whether a word appended to `kept` would open a sentence: nothing but
-/// whitespace so far, or the last visible character ends a sentence.
-fn opens_sentence(kept: &str) -> bool {
-    kept.trim_end()
-        .chars()
-        .next_back()
-        .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…'))
-}
-
-/// Appends `segment` to `kept`. While `capital_owed` is set, the first
-/// alphanumeric character of `segment` is uppercased and the debt is settled.
-fn push_restoring_capital(kept: &mut String, segment: &str, capital_owed: &mut bool) {
-    if *capital_owed {
-        if let Some((index, first)) = segment.char_indices().find(|(_, c)| c.is_alphanumeric()) {
-            *capital_owed = false;
-            kept.push_str(&segment[..index]);
-            kept.extend(first.to_uppercase());
-            kept.push_str(&segment[index + first.len_utf8()..]);
-            return;
-        }
-    }
-    kept.push_str(segment);
-}
-
-/// Deletes every match of one filler pattern. A capitalized filler that opened
-/// a sentence hands its capital to the word that takes its place, so
-/// "Um, so I think" becomes "So I think" rather than "so I think".
-fn remove_filler_matches(text: &str, pattern: &Regex) -> String {
-    let mut kept = String::with_capacity(text.len());
-    let mut resume = 0;
-    let mut capital_owed = false;
-
-    for filler in pattern.find_iter(text) {
-        push_restoring_capital(&mut kept, &text[resume..filler.start()], &mut capital_owed);
-        let capitalized = filler.as_str().starts_with(char::is_uppercase);
-        capital_owed |= capitalized && opens_sentence(&kept);
-        resume = filler.end();
-    }
-    push_restoring_capital(&mut kept, &text[resume..], &mut capital_owed);
-
-    kept
-}
-
 /// Removes filler words from transcription output when enabled.
 ///
 /// Built-in removal is two-tiered: [`UNIVERSAL_FILLER_WORDS`] apply regardless
@@ -436,31 +395,39 @@ pub fn remove_filler_words(
         return text.to_string();
     }
 
-    // Build filler patterns from custom list or the built-in tiers
-    let patterns: Vec<Regex> = match custom_filler_words {
+    // Custom list or the built-in tiers. Matching (whole word, lowercase or
+    // first letter capitalised, with its own comma) lives in `filler_words`.
+    // Universal tokens and a user's own list also match in capitals ("UHM");
+    // gated ones are real words elsewhere, so "ER" or "UM" stay.
+    let fillers: Vec<Filler> = match custom_filler_words {
         Some(words) => words
             .iter()
-            .filter_map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).ok())
+            .map(|word| Filler {
+                word: word.trim(),
+                any_case: true,
+            })
             .collect(),
         None => UNIVERSAL_FILLER_WORDS
             .iter()
+            .map(|word| Filler {
+                word,
+                any_case: true,
+            })
             .chain(
                 language
                     .language()
                     .map(gated_filler_words_for_language)
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|word| Filler {
+                        word,
+                        any_case: false,
+                    }),
             )
-            .map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).unwrap())
             .collect(),
     };
 
-    // Remove filler words
-    let mut filtered = text.to_string();
-    for pattern in &patterns {
-        filtered = remove_filler_matches(&filtered, pattern);
-    }
-
-    filtered
+    super::filler_words::apply(text, &fillers)
 }
 
 /// Applies non-filler transcription cleanup.
@@ -552,6 +519,7 @@ mod tests {
     fn test_filter_filler_words_case_insensitive() {
         let text = "UHM this is UH a test";
         let result = filter_transcription_output(text, "en", &None);
+        // The leading filler hands its capital on.
         assert_eq!(result, "This is a test");
     }
 

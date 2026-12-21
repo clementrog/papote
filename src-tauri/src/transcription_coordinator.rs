@@ -1,6 +1,6 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
-use crate::settings::ShortcutActivation;
+use crate::settings::{PostProcessOverride, PostProcessOverrides, ShortcutActivation};
 use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -70,6 +70,10 @@ struct PendingRelease {
 struct PendingPress {
     binding_id: String,
     hotkey_string: String,
+    /// Runtime post-process routing from the CLI invocation that pressed this.
+    /// It travels with the press, so a press that is forgotten or ignored takes
+    /// its routing with it and a deferred press keeps it until it starts.
+    route: Option<PostProcessOverride>,
     /// The real key-down time, so a hold that straddles the drain is still
     /// measured from when the user pressed, not from when recording began.
     pressed_at: Instant,
@@ -168,6 +172,10 @@ struct InputEvent {
     /// They fire on every edge by design and must never be debounced —
     /// dropping one desyncs toggle parity and wedges recording on.
     external: bool,
+    /// Runtime-only post-process routing (`--prompt-id` / `--model`) supplied
+    /// by the invocation that produced this edge. Bound to the recording this
+    /// input starts — and dropped with the input if it never starts one.
+    route: Option<PostProcessOverride>,
     /// When the sender observed the edge, not when the coordinator thread
     /// dequeues it. The coordinator executes `Effect::Start` inline, and the
     /// first activation after startup spends hundreds of milliseconds
@@ -197,6 +205,9 @@ enum Effect {
     Start {
         binding_id: String,
         hotkey_string: String,
+        /// Routing to bind to the recording this start begins, if the input
+        /// that produced it carried any.
+        route: Option<PostProcessOverride>,
     },
     Stop {
         binding_id: String,
@@ -370,6 +381,7 @@ impl CoordinatorState {
                         binding_id: input.binding_id,
                         hotkey_string: input.hotkey_string,
                         pressed_at: now,
+                        route: input.route,
                     });
                 }
                 BusyAction::Forget => {
@@ -393,6 +405,7 @@ impl CoordinatorState {
                         input.hotkey_string,
                         now,
                         locked,
+                        input.route,
                     ));
                 }
                 Stage::Recording(id) if id == &input.binding_id => {
@@ -500,18 +513,31 @@ impl CoordinatorState {
         None
     }
 
-    fn on_cancel(&mut self, recording_was_active: bool) {
+    /// Returns whether the executor still has to clean up a recording — that
+    /// is, one that began *after* the caller ran its own cleanup.
+    ///
+    /// `recording_was_active` was sampled when the cancel was issued, which can
+    /// be much earlier: a `ProcessingFinished` queued ahead of this command can
+    /// start a remembered press in between (a preview resolving, say). That
+    /// recording began after the caller already cancelled the capture, so
+    /// nothing else will ever stop it.
+    ///
+    /// When `recording_was_active` the caller has already cleaned that
+    /// recording up, so asking again would run the whole cancellation twice for
+    /// one cancel — unregistering the cancel shortcut, cancelling capture and
+    /// unloading the model a second time.
+    fn on_cancel(&mut self, recording_was_active: bool) -> bool {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
         // asked for silence, not a deferred recording.
         self.pending_press = None;
+        let recording_now = matches!(self.stage, Stage::Recording(_));
         // Don't reset during processing — wait for the pipeline to finish.
-        if !matches!(self.stage, Stage::Processing)
-            && (recording_was_active || matches!(self.stage, Stage::Recording(_)))
-        {
+        if !matches!(self.stage, Stage::Processing) && (recording_was_active || recording_now) {
             self.stage = Stage::Idle;
             self.hold = None;
         }
+        recording_now && !recording_was_active
     }
 
     fn on_processing_finished(&mut self) -> Option<Effect> {
@@ -527,6 +553,7 @@ impl CoordinatorState {
             pending.hotkey_string,
             pending.pressed_at,
             pending.locked,
+            pending.route,
         ))
     }
 
@@ -548,12 +575,14 @@ impl CoordinatorState {
         hotkey_string: String,
         pressed_at: Instant,
         locked: bool,
+        route: Option<PostProcessOverride>,
     ) -> Effect {
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
             binding_id,
             hotkey_string,
+            route,
         }
     }
 
@@ -614,6 +643,17 @@ impl TranscriptionCoordinator {
                     let was_locked = state.is_recording_locked();
                     match cmd {
                         Command::Input(input) => {
+                            // While a rewrite is pending, the plain-transcription
+                            // input means "paste the transcript as it is". It
+                            // is used up here, so it is not also remembered as
+                            // the start of a new recording.
+                            if input.is_pressed
+                                && input.binding_id == "transcribe"
+                                && crate::actions::skip_rewrite_if_pending()
+                            {
+                                debug!("Plain-transcription input used to skip the rewrite");
+                                continue;
+                            }
                             // Hold durations are measured edge-to-edge via the
                             // sender's stamp, so time spent blocked in a prior
                             // effect (first-activation mic init) cannot turn a
@@ -629,7 +669,9 @@ impl TranscriptionCoordinator {
                             // A cancel while transcribing ends the take too.
                             let busy =
                                 recording_was_active || matches!(state.stage, Stage::Processing);
-                            state.on_cancel(recording_was_active);
+                            if state.on_cancel(recording_was_active) {
+                                abandon_recording(&app);
+                            }
                             if busy {
                                 emit_recording_phase(&app, RecordingPhase::Cancelled);
                             }
@@ -664,51 +706,45 @@ impl TranscriptionCoordinator {
         mode: ShortcutActivation,
         hold_threshold: Duration,
     ) {
-        self.send(
-            binding_id,
-            hotkey_string,
+        self.send(InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: hotkey_string.to_string(),
             is_pressed,
             mode,
             hold_threshold,
-            false,
-        );
+            external: false,
+            route: None,
+            received_at: Instant::now(),
+        });
     }
 
     /// Send an external trigger (SIGUSR2, CLI flag). Always a toggle press,
     /// always exempt from debounce — see [`InputEvent::external`].
-    pub fn send_external_input(&self, binding_id: &str, source: &str) {
-        self.send(
-            binding_id,
-            source,
-            true,
-            ShortcutActivation::Toggle,
-            Duration::ZERO,
-            true,
-        );
-    }
-
-    fn send(
+    ///
+    /// `route` is the invocation's runtime post-process routing. It is bound to
+    /// whichever recording this press starts — immediately, or after the
+    /// current pipeline drains — and is discarded if the press never starts
+    /// one, so it can never land on somebody else's dictation.
+    pub fn send_external_input(
         &self,
         binding_id: &str,
-        hotkey_string: &str,
-        is_pressed: bool,
-        mode: ShortcutActivation,
-        hold_threshold: Duration,
-        external: bool,
+        source: &str,
+        route: Option<PostProcessOverride>,
     ) {
-        if self
-            .tx
-            .send(Command::Input(InputEvent {
-                binding_id: binding_id.to_string(),
-                hotkey_string: hotkey_string.to_string(),
-                is_pressed,
-                mode,
-                hold_threshold,
-                external,
-                received_at: Instant::now(),
-            }))
-            .is_err()
-        {
+        self.send(InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: source.to_string(),
+            is_pressed: true,
+            mode: ShortcutActivation::Toggle,
+            hold_threshold: Duration::ZERO,
+            external: true,
+            route,
+            received_at: Instant::now(),
+        });
+    }
+
+    fn send(&self, input: InputEvent) {
+        if self.tx.send(Command::Input(input)).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -737,8 +773,9 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Start {
             binding_id,
             hotkey_string,
+            route,
         } => {
-            let started = start(app, &binding_id, &hotkey_string);
+            let started = start(app, &binding_id, &hotkey_string, route);
             state.on_start_result(&binding_id, started);
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
@@ -754,18 +791,49 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
     }
 }
 
+/// Stop a recording that is still live when a cancel is processed.
+///
+/// Cancels the capture directly rather than re-entering
+/// `cancel_current_operation` — that is what queued this command, and this
+/// recording started after it had already cancelled the capture it could see.
+fn abandon_recording(app: &AppHandle) {
+    debug!("Cancel found a live recording; abandoning it");
+    // The recording really ran — it registered the dynamic Escape binding and
+    // bound this action's CLI routing — so it needs the same cleanup as any
+    // other cancellation. Everything except notifying the coordinator, which
+    // is the command being handled right now.
+    crate::utils::cancel_pipeline_cleanup(app);
+}
+
 /// Execute a start effect; returns whether recording actually began, so the
 /// state machine can roll back its optimistic transition on failure.
-fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
+fn start(
+    app: &AppHandle,
+    binding_id: &str,
+    hotkey_string: &str,
+    route: Option<PostProcessOverride>,
+) -> bool {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return false;
     };
+    // Bind this input's routing to the recording about to begin, replacing any
+    // binding left by an earlier one. Every start rebinds (usually to `None`),
+    // so routing can never outlive the recording it was issued for.
+    let overrides = app.try_state::<PostProcessOverrides>();
+    if let Some(overrides) = &overrides {
+        overrides.bind(route);
+    }
     action.start(app, binding_id, hotkey_string);
     let recording = app
         .try_state::<Arc<AudioRecordingManager>>()
         .is_some_and(|a| a.is_recording());
     if !recording {
+        // Nothing will consume the binding; drop it rather than leave it for
+        // an unrelated later dictation.
+        if let Some(overrides) = &overrides {
+            overrides.clear();
+        }
         debug!("Start for '{binding_id}' did not begin recording; staying idle");
     }
     recording
@@ -966,8 +1034,169 @@ mod tests {
             mode: ShortcutActivation::PushToTalk,
             hold_threshold: Duration::ZERO,
             external: false,
+            route: None,
             received_at: Instant::now(),
         }
+    }
+
+    const POST_PROCESS_BINDING: &str = "transcribe_with_post_process";
+
+    fn route() -> Option<PostProcessOverride> {
+        Some(PostProcessOverride {
+            prompt_id: Some("structured".into()),
+            ..Default::default()
+        })
+    }
+
+    /// A `handy --prompt-id … --toggle-post-process` invocation.
+    fn routed_cli_press(binding_id: &str) -> InputEvent {
+        InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: "CLI".to_string(),
+            is_pressed: true,
+            mode: ShortcutActivation::Toggle,
+            hold_threshold: Duration::ZERO,
+            external: true,
+            route: route(),
+            received_at: Instant::now(),
+        }
+    }
+
+    fn started_route(effect: Option<Effect>) -> Option<PostProcessOverride> {
+        match effect {
+            Some(Effect::Start { route, .. }) => route,
+            other => panic!("expected a start effect, got {other:?}"),
+        }
+    }
+
+    /// The happy path: the routing reaches the recording this press starts.
+    #[test]
+    fn routed_cli_press_binds_its_routing_to_the_recording_it_starts() {
+        let mut state = CoordinatorState::new();
+        let effect = state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+        assert_eq!(started_route(effect), route());
+    }
+
+    /// An earlier dictation is still post-processing. Its own job must finish
+    /// on the persisted settings — nothing binds routing to it — and the CLI's
+    /// routing has to survive the wait and land on the recording it asked for.
+    #[test]
+    fn routing_waits_for_an_earlier_job_instead_of_hijacking_it() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        assert!(
+            state
+                .on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now())
+                .is_none(),
+            "the press is remembered, not started, while the pipeline is busy"
+        );
+
+        // The in-flight job drains, and only now does the new recording start.
+        assert_eq!(started_route(state.on_processing_finished()), route());
+    }
+
+    /// A different binding is already recording, so the CLI press is ignored.
+    /// Its routing must be dropped with it, not left for a later dictation.
+    #[test]
+    fn routing_is_dropped_when_another_binding_is_recording() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording("transcribe".to_string());
+
+        assert!(state
+            .on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now())
+            .is_none());
+        assert!(state.pending_press.is_none(), "nothing is left holding it");
+    }
+
+    /// Two toggle presses inside one busy window net to no-op. The second
+    /// forgets the first, and the routing goes with it.
+    #[test]
+    fn routing_is_dropped_when_the_press_is_forgotten() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+
+        assert!(state.pending_press.is_none());
+        assert!(
+            state.on_processing_finished().is_none(),
+            "a forgotten press must not start a recording later"
+        );
+    }
+
+    /// The exact race: a preview keeps the pipeline busy, a press is
+    /// remembered behind it, the user resolves the preview (queuing a drain),
+    /// and the cancel they issued while nothing was recording is processed only
+    /// after that drain has started a recording. The cancel sampled
+    /// `recording_was_active = false`, so unless it looks at the state it finds
+    /// now, that recording is left running with nothing able to stop it.
+    #[test]
+    fn cancel_stops_a_recording_started_by_a_queued_drain() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        // A press arrives while the preview still holds the pipeline.
+        assert!(state.on_input(toggle_input(true), Instant::now()).is_none());
+
+        // Preview wins the race: draining starts the remembered press.
+        assert!(matches!(
+            state.on_processing_finished(),
+            Some(Effect::Start { .. })
+        ));
+        assert!(matches!(state.stage, Stage::Recording(_)));
+
+        // Now the cancel lands, still carrying the state from when it was issued.
+        assert!(
+            state.on_cancel(false),
+            "the cancel must abandon the recording it finds live"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    /// The ordinary case: the user cancels while recording, so the caller has
+    /// already cleaned that recording up before queueing this command. Asking
+    /// for cleanup again would run the whole cancellation twice for one cancel.
+    #[test]
+    fn cancelling_an_active_recording_requests_no_second_cleanup() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording(BINDING.to_string());
+
+        assert!(
+            !state.on_cancel(true),
+            "the caller already cleaned up the recording it cancelled"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn cancel_requests_no_cleanup_when_nothing_is_recording() {
+        let mut state = CoordinatorState::new();
+        assert!(!state.on_cancel(false), "nothing to abandon when idle");
+
+        // Processing with no recording: the pipeline finishes on its own.
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+        assert!(!state.on_cancel(false));
+
+        // And an active recording reported by the caller stays the caller's.
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording(BINDING.to_string());
+        assert!(!state.on_cancel(true));
+    }
+
+    /// Cancelling abandons the remembered press, routing included.
+    #[test]
+    fn cancelling_drops_pending_routing() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+
+        state.on_cancel(false);
+
+        assert!(state.pending_press.is_none());
+        assert!(state.on_processing_finished().is_none());
     }
 
     /// Feeds an event sequence to a real [`CoordinatorState`] the way the
@@ -1105,6 +1334,7 @@ mod tests {
                     mode: ShortcutActivation::Toggle,
                     hold_threshold: Duration::ZERO,
                     external: true,
+                    route: None,
                     received_at: at,
                 },
                 at,
@@ -1168,6 +1398,7 @@ mod tests {
             mode: ShortcutActivation::Toggle,
             hold_threshold: Duration::ZERO,
             external,
+            route: None,
             received_at: Instant::now(),
         }
     }
@@ -1294,6 +1525,7 @@ mod tests {
             mode,
             hold_threshold: HOLD_THRESHOLD,
             external: false,
+            route: None,
             received_at: Instant::now(),
         }
     }

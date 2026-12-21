@@ -11,8 +11,10 @@ use super::{
     Transcription, TranscriptionManager,
 };
 use crate::audio_toolkit::chunking::Chunker;
+use crate::audio_toolkit::lang_id::detect_output_language;
 use crate::engine_supervisor::EngineError;
 use crate::managers::audio::create_detector;
+use crate::settings::get_settings;
 
 /// Tries per chunk when a dictation's cancel interrupts it.
 const MAX_CHUNK_ATTEMPTS: usize = 3;
@@ -52,12 +54,13 @@ impl TranscriptionManager {
         self.touch_activity();
         self.initiate_model_load(false);
         // Read once: the model can't change until the job ends.
+        let vocabulary = self.capture_vocabulary(&get_settings(&self.app_handle));
         let BatchContext {
             settings,
             active_model,
             setup,
             ..
-        } = self.batch_context(&audio)?;
+        } = self.batch_context(&audio, &vocabulary)?;
 
         let backend = settings.vad_backend;
         let app_handle = self.app_handle.clone();
@@ -110,13 +113,18 @@ impl TranscriptionManager {
             .into_iter()
             .map(|t| {
                 let output_language = setup.output_language(&settings, t.language);
-                post_process_transcription_text(
+                let text = post_process_transcription_text(
                     t.text,
                     &settings,
-                    setup.custom_words_prompted(),
                     &output_language,
                     &setup.languages,
-                )
+                );
+                // The same name fixes a dictation gets.
+                let language = output_language
+                    .language()
+                    .map(str::to_owned)
+                    .or_else(|| detect_output_language(&text, &setup.languages));
+                vocabulary.correct(&text, language.as_deref(), &setup.model_family)
             })
             .filter(|p| !p.trim().is_empty())
             .collect();

@@ -1,7 +1,9 @@
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
+import NotchOverlay, { NOTCH_BARS } from "./NotchOverlay";
+import type { NotchGeometry, NotchMode } from "./NotchOverlay";
 import { commands, events } from "@/bindings";
 import type {
   Notice,
@@ -21,11 +23,24 @@ type OverlayState =
   | "streaming"
   | "transcribing"
   | "processing"
+  | "problem"
   | "notice"
   | "live_notice";
+type OverlayPlacement = "top" | "bottom" | "notch";
 
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
+
+const toPlacement = (value: string | undefined): OverlayPlacement =>
+  value === "top" || value === "notch" ? value : "bottom";
+
+// Notch bars. The 16 mic buckets run low to high frequency; pairs are spread
+// from the middle bar outwards so the loudest part of a voice sits in the
+// center. Levels rise fast and fall slower (about 50 ms up, 150 ms down at the
+// ~30 Hz the backend emits them).
+const NOTCH_BAR_BUCKETS = [3, 1, 0, 2, 4];
+const NOTCH_RISE = 0.48;
+const NOTCH_FALL = 0.2;
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -51,6 +66,11 @@ const RecordingOverlay: React.FC = () => {
   // Stay visually in an arming state until the backend processes the first
   // actual microphone sample chunk.
   const [captureReady, setCaptureReady] = useState(false);
+  // False when the stream is open but has only delivered exact zeros (a muted
+  // input, a MacBook microphone with the lid closed). The backend reports
+  // readiness again, as live, if real input arrives later.
+  const [inputLive, setInputLive] = useState(true);
+  const readyRef = useRef(false);
   // Recording starts while the model loads in the background. Say so, otherwise
   // a cold start looks like an empty Live preview that ignores speech, then a
   // hung "Transcribing..." spinner. Once recording stops, any in-flight load is
@@ -75,7 +95,17 @@ const RecordingOverlay: React.FC = () => {
   const [session, setSession] = useState(0);
   // Overlay placement (top vs bottom of the screen). The Live panel grows downward
   // from a top overlay (oldest line under the pill) and upward from a bottom one.
-  const [position, setPosition] = useState<"top" | "bottom">("bottom");
+  const [position, setPosition] = useState<OverlayPlacement>("bottom");
+  // Notch placement only: the screen's notch facts, the bar levels and the
+  // sentence shown when a session ends on a problem.
+  const [notchGeometry, setNotchGeometry] = useState<NotchGeometry>({
+    notchWidth: 0,
+    topHeight: 30,
+  });
+  const [notchLevels, setNotchLevels] = useState<number[]>(
+    Array(NOTCH_BARS).fill(0),
+  );
+  const [problemKey, setProblemKey] = useState<string | null>(null);
   // True once live text overflows the cap. A top overlay fades its top edge only
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
@@ -85,6 +115,7 @@ const RecordingOverlay: React.FC = () => {
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
+  const notchLevelsRef = useRef<number[]>(Array(NOTCH_BARS).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
   // user is at the bottom; if they scroll up to read history, auto-follow pauses
   // until they scroll back down.
@@ -92,7 +123,29 @@ const RecordingOverlay: React.FC = () => {
   const pinnedRef = useRef(true);
   const direction = getLanguageDirection(i18n.language);
 
+  // Tell the backend when a recording's overlay is actually on screen (two
+  // frames after React commits it), for the dictation timing line.
   useEffect(() => {
+    if (!isVisible || (state !== "recording" && state !== "streaming")) return;
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => void emit("overlay-painted"));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [isVisible, state, session]);
+
+  useEffect(() => {
+    // The listeners are registered asynchronously, so the effect can't return
+    // their teardown directly. Park it in `cleanup` and honour a disposal that
+    // lands mid-registration, otherwise every remount (StrictMode's dev
+    // double-mount, HMR) leaves a second live listener behind — and the
+    // subtitle handler below accumulates, so a duplicate one doubles the text.
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+
     const setupEventListeners = async () => {
       const unlistenNotice = await listen<Notice>("overlay-notice", (event) => {
         clearTimeout(fadeTimerRef.current);
@@ -108,24 +161,20 @@ const RecordingOverlay: React.FC = () => {
         // them would overwrite that event and leave the overlay stuck arming.
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
+          setInputLive(true);
+          readyRef.current = false;
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
+          notchLevelsRef.current = Array(NOTCH_BARS).fill(0);
+          setNotchLevels(Array(NOTCH_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
+          setProblemKey(null);
         }
 
-        await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
-        try {
-          const settings = await commands.getAppSettings();
-          if (settings.status === "ok") {
-            setPosition(
-              settings.data.overlay_position === "top" ? "top" : "bottom",
-            );
-          }
-        } catch {
-          // Keep the previous/default placement if settings can't be read.
-        }
+        // Show the state at once, with the language and placement already
+        // known (both are read at startup and on every earlier show). Waiting
+        // for the two settings reads below held the overlay back on every key
+        // press, and let two quick state changes land out of order.
         setState(overlayState);
         if (overlayState === "streaming") {
           setPhase("listening");
@@ -135,11 +184,26 @@ const RecordingOverlay: React.FC = () => {
           setSession((s) => s + 1); // remount the card fresh for this session
         }
         setIsVisible(true);
+
+        // Then pick up a language or placement changed in Settings since the
+        // last show.
+        await syncLanguageFromSettings();
+        // The Live panel flows downward from a top overlay and upward from a
+        // bottom one; read the placement so the layout can flip to match.
+        try {
+          const settings = await commands.getAppSettings();
+          if (settings.status === "ok") {
+            setPosition(toPlacement(settings.data.overlay_position));
+          }
+        } catch {
+          // Keep the previous/default placement if settings can't be read.
+        }
       });
 
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
+        readyRef.current = false;
         // A notice keeps rendering while it fades. Dropping the transcript here
         // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
@@ -149,10 +213,17 @@ const RecordingOverlay: React.FC = () => {
         }, OVERLAY_FADE_MS);
       });
 
-      const unlistenReady = await listen("recording-ready", () => {
-        setElapsed(0);
-        setCaptureReady(true);
-      });
+      const unlistenReady = await listen<boolean | null>(
+        "recording-ready",
+        (event) => {
+          if (!readyRef.current) {
+            readyRef.current = true;
+            setElapsed(0);
+            setCaptureReady(true);
+          }
+          setInputLive(event.payload !== false);
+        },
+      );
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
@@ -164,7 +235,28 @@ const RecordingOverlay: React.FC = () => {
         });
         smoothedLevelsRef.current = smoothed;
         setLevels(smoothed.slice(0, WAVE_BARS));
+
+        const notch = notchLevelsRef.current.map((prev, bar) => {
+          const bucket = NOTCH_BAR_BUCKETS[bar] * 2;
+          const target = Math.max(
+            newLevels[bucket] || 0,
+            newLevels[bucket + 1] || 0,
+          );
+          const rate = target > prev ? NOTCH_RISE : NOTCH_FALL;
+          return prev + (target - prev) * rate;
+        });
+        notchLevelsRef.current = notch;
+        setNotchLevels(notch);
       });
+
+      const unlistenGeometry = await listen<NotchGeometry>(
+        "notch-geometry",
+        (event) => setNotchGeometry(event.payload),
+      );
+
+      const unlistenProblem = await listen<string>("overlay-problem", (event) =>
+        setProblemKey(event.payload),
+      );
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
         setStreamText(event.payload);
@@ -175,6 +267,26 @@ const RecordingOverlay: React.FC = () => {
         setPhase(payload.phase);
         if (payload.kind) setWorkKind(payload.kind);
       });
+
+      // Live draft subtitles (macOS SpeechAnalyzer, experimental) reuse the Live
+      // panel: finalized spans accumulate as committed text, volatile ones replace
+      // the tentative tail. Draft only — never pasted.
+      const unlistenSubtitle = await listen<{ text: string; isFinal: boolean }>(
+        "live-subtitle",
+        (event) => {
+          const { text, isFinal } = event.payload;
+          setStreamText((prev) =>
+            isFinal
+              ? {
+                  committed: prev.committed
+                    ? `${prev.committed} ${text}`
+                    : text,
+                  tentative: "",
+                }
+              : { ...prev, tentative: text },
+          );
+        },
+      );
 
       // The backend ends every `loading_started` with exactly one of completed
       // or failed, so only those end a load. Other events (e.g. `unloaded` from
@@ -203,21 +315,42 @@ const RecordingOverlay: React.FC = () => {
         },
       );
 
-      return () => {
+      cleanup = () => {
         unlistenNotice();
         unlistenShow();
         unlistenHide();
         unlistenReady();
         unlistenLevel();
+        unlistenGeometry();
+        unlistenProblem();
         unlistenStream();
         unlistenPhase();
+        unlistenSubtitle();
         unlistenModel();
         clearTimeout(modelLoadTimerRef.current);
         clearTimeout(fadeTimerRef.current);
       };
+      if (disposed) cleanup();
     };
 
     setupEventListeners();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
+
+  // Read the placement once at startup, so the first show of a session already
+  // renders the right overlay form.
+  useEffect(() => {
+    commands
+      .getAppSettings()
+      .then((settings) => {
+        if (settings.status === "ok") {
+          setPosition(toPlacement(settings.data.overlay_position));
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
@@ -262,6 +395,50 @@ const RecordingOverlay: React.FC = () => {
       Math.ceil(probe.getBoundingClientRect().width) + NOTICE_PILL_CHROME,
     );
   }, [noticeTitle, isVisible]);
+
+  // ---- Notch placement: one card for every state. It stays mounted while
+  // hidden so the next opening always starts from the closed shape.
+  if (position === "notch") {
+    const stopped =
+      state === "transcribing" ||
+      state === "processing" ||
+      (state === "streaming" && phase === "working");
+    // The stream is open but nothing comes out of it. Say so while the user is
+    // still talking, and keep saying it through the stop: there is nothing to
+    // work on, so no spinner.
+    const silent = captureReady && !inputLive;
+    const mode: NotchMode =
+      state === "problem" || isNoticeState(state) || silent
+        ? "problem"
+        : stopped
+          ? "working"
+          : captureReady
+            ? "recording"
+            : "arming";
+    const problemText =
+      state === "problem" && problemKey
+        ? t(`overlay.problem.${problemKey}`)
+        : isNoticeState(state)
+          ? noticeTitle
+          : silent
+            ? t("overlay.problem.noSound")
+            : "";
+    const hasLiveText =
+      state === "streaming" &&
+      (streamText.committed.length > 0 || streamText.tentative.length > 0);
+    return (
+      <NotchOverlay
+        open={isVisible}
+        geometry={notchGeometry}
+        mode={mode}
+        levels={notchLevels}
+        text={hasLiveText ? streamText : null}
+        timer={`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`}
+        problem={problemText}
+        direction={direction}
+      />
+    );
+  }
 
   if (!isVisible && !shownNotice) return null;
 

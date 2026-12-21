@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Échec de la définition du raccourci : {{error}}"
+          "set": "Échec de la définition du raccourci : {{error}}",
+          "stop": "Impossible d'arrêter la capture du raccourci : {{error}}"
         }
       },
       "language": {
@@ -463,6 +464,21 @@
       "volume": {
         "title": "Volume",
         "description": "Ajuster le volume du signal sonore"
+      },
+      "lowerVolumeInsteadOfMute": {
+        "label": "Baisser au lieu de couper",
+        "description": "Pendant l'enregistrement, baisser le son du système au cinquième de son volume au lieu de le couper, pour qu'un appel ou de la musique reste audible en fond"
+      },
+      "pauseMediaWhileRecording": {
+        "label": "Mettre les médias en pause pendant l'enregistrement",
+        "description": "Mettre en pause Musique, Spotify, VLC ou un navigateur qui joue du son pendant la dictée, puis les relancer si Handy les a mis en pause. macOS demande une fois par app l'autorisation de la contrôler"
+      },
+      "browserPause": {
+        "title": "Mettre aussi le navigateur en pause",
+        "description": "Pour mettre un navigateur en pause, Handy écoute son niveau sonore (sans jamais l'enregistrer) pour vérifier que la pause a marché. Il faut l'autorisation macOS Enregistrement de l'audio du système",
+        "allow": "Autoriser",
+        "granted": "Autorisé",
+        "denied": "Activez Handy dans Réglages Système › Confidentialité et sécurité › Enregistrement de l'écran et de l'audio du système"
       }
     },
     "advanced": {
@@ -523,7 +539,8 @@
           "description": "Afficher un retour visuel pendant l'enregistrement et la transcription. Sur Linux, 'Aucune' est recommandé.",
           "options": {
             "bottom": "Bas",
-            "top": "Haut"
+            "top": "Haut",
+            "notch": "Encoche"
           }
         }
       },
@@ -586,7 +603,7 @@
       },
       "customWords": {
         "title": "Mots personnalisés",
-        "description": "Aidez les modèles compatibles à reconnaître les noms et les termes spécialisés. La correction approximative est actuellement limitée aux mots utilisant les lettres A à Z et des chiffres.",
+        "description": "Les noms et termes à bien écrire. Les modèles Whisper, Parakeet et Qwen utilisent cette liste. Les modèles Cohere et Canary ne le peuvent pas.",
         "placeholder": "Ajouter un mot",
         "add": "Ajouter",
         "remove": "Supprimer {{word}}",
@@ -627,6 +644,14 @@
           "traditionalTw": "Traditionnel (Taïwan)",
           "traditionalHk": "Traditionnel (Hong Kong)"
         }
+      },
+      "spokenFormatting": {
+        "title": "Mise en forme dictée",
+        "description": "Dire « à la ligne », « nouveau paragraphe », « ouvrez les guillemets » ou « fermez les guillemets » insère le retour à la ligne ou les guillemets."
+      },
+      "spokenSymbols": {
+        "title": "Symboles dictés",
+        "description": "Dire le nom d'un symbole l'écrit : « hashtag lancement » devient #lancement, « paul arobase gmail » devient paul@gmail et « tiret du bas » devient _."
       }
     },
     "postProcessing": {
@@ -689,7 +714,8 @@
         "createPrompt": "Créer le prompt",
         "cancel": "Annuler",
         "selectToEdit": "Sélectionnez un prompt ci-dessus pour voir et modifier ses détails.",
-        "createFirst": "Cliquez sur 'Créer un nouveau prompt' ci-dessus pour créer votre premier prompt de post-traitement."
+        "createFirst": "Cliquez sur 'Créer un nouveau prompt' ci-dessus pour créer votre premier prompt de post-traitement.",
+        "previewBeforePaste": "Relire dans une fenêtre d'aperçu avant de coller"
       }
     },
     "history": {
@@ -892,6 +918,10 @@
         "description": "Aidez-nous à continuer à construire Handy",
         "button": "Faire un don"
       },
+      "basedOn": {
+        "title": "Basé sur {{upstream}}",
+        "description": "{{app}} est une version indépendante de {{upstream}}, l'app de dictée open source de CJ Pais (licence MIT). Le projet {{upstream}} ne la soutient pas et n'y est pas lié."
+      },
       "acknowledgments": {
         "title": "Remerciements",
         "ggml": {
@@ -984,7 +1014,17 @@
   "overlay": {
     "transcribing": "Transcription...",
     "processing": "Traitement...",
-    "loadingModel": "Chargement du modèle..."
+    "loadingModel": "Chargement du modèle...",
+    "problem": {
+      "microphoneDenied": "L'accès au micro est désactivé.",
+      "noMicrophone": "Aucun micro trouvé.",
+      "noSound": "Aucun son ne vient du micro.",
+      "recordingFailed": "Impossible de lancer l'enregistrement.",
+      "transcriptionFailedKept": "Transcription échouée. L'enregistrement est dans l'historique.",
+      "transcriptionFailedLost": "Transcription échouée. L'enregistrement n'a pas été conservé.",
+      "pasteFailedMenu": "Collage impossible. Menu Handy › Copier la dernière transcription.",
+      "pasteFailedClipboard": "Collage impossible. Appuyez sur ⌘V pour coller."
+    }
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} bloque peut-être 1 raccourci",
@@ -996,5 +1036,19 @@
     "learnMore": "Comment résoudre ce problème",
     "recorderBlocked": "Impossible d'enregistrer un raccourci pour le moment : Secure Input de macOS bloque les événements clavier. Résolvez d'abord l'avertissement Secure Input.",
     "dismiss": "Ignorer"
+  },
+  "preview": {
+    "title": "Vérifier avant insertion",
+    "finalLabel": "Texte final",
+    "showRaw": "Afficher la transcription brute",
+    "hideRaw": "Masquer la transcription brute",
+    "words": "{{count}} mots",
+    "lines": "{{count}} lignes",
+    "tokens": "~{{count}} jetons",
+    "paste": "Coller",
+    "copy": "Copier",
+    "copied": "Copié",
+    "cancel": "Annuler",
+    "hint": "Modifiez librement · ⌘↵ pour coller · Échap pour annuler"
   }
 }

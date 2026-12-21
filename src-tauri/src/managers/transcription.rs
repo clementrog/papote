@@ -1,7 +1,7 @@
 use crate::audio_toolkit::chunking;
 use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
+    detect_output_language, normalize_transcription_output, remove_filler_words, spoken_formatting,
+    spoken_symbols, OutputLanguageEvidence,
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
@@ -19,6 +19,7 @@ use crate::overlay;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
+use crate::vocabulary::{VocabularyCache, VocabularySnapshot};
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
 use live::LiveSession;
@@ -243,6 +244,8 @@ impl Drop for StreamWorkerGuard {
 
 #[derive(Clone)]
 pub struct TranscriptionManager {
+    vocabulary_cache: Arc<VocabularyCache>,
+    recording_vocabulary: Arc<Mutex<Option<Arc<VocabularySnapshot>>>>,
     /// The transcribe-cpp engine: owns the worker process, its model, and
     /// recovery from crashes and hangs.
     engine: EngineSupervisor,
@@ -283,6 +286,12 @@ pub struct TranscriptionManager {
 impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
+            vocabulary_cache: Arc::new(VocabularyCache::new(
+                get_settings(app_handle)
+                    .shared_vocabulary_path
+                    .map(|path| crate::utils::expand_home(&path)),
+            )),
+            recording_vocabulary: Arc::new(Mutex::new(None)),
             engine: EngineSupervisor::new(!transcribe_gpu_disabled_for_host()),
             model_manager,
             app_handle: app_handle.clone(),
@@ -979,15 +988,51 @@ impl TranscriptionManager {
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.complete(Instant::now(), audio, None)?.text)
+        let vocabulary = self.capture_vocabulary(&get_settings(&self.app_handle));
+        Ok(self
+            .complete(Instant::now(), audio, None, &vocabulary)?
+            .text)
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
     /// batch run of the whole recording when there is no live result.
-    pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+    /// `vocabulary` is the one frozen when the recording started, even if the
+    /// settings changed meanwhile.
+    pub fn transcribe_recording(
+        &self,
+        samples: Vec<f32>,
+        vocabulary: &VocabularySnapshot,
+    ) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live)
+        self.complete(started, samples, live, vocabulary)
+    }
+
+    /// Freeze vocabulary before capture, sharing the same snapshot with warm-up and ASR.
+    pub fn begin_recording_vocabulary(&self, settings: &AppSettings) -> Arc<VocabularySnapshot> {
+        let snapshot = self.capture_vocabulary(settings);
+        *self
+            .recording_vocabulary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&snapshot));
+        snapshot
+    }
+
+    pub fn capture_vocabulary(&self, settings: &AppSettings) -> Arc<VocabularySnapshot> {
+        Arc::new(VocabularySnapshot::capture(
+            &self.vocabulary_cache,
+            &settings.custom_words,
+            &settings.vocabulary_exclusions,
+            &settings.vocabulary_corrections,
+        ))
+    }
+
+    pub fn take_recording_vocabulary(&self) -> Arc<VocabularySnapshot> {
+        self.recording_vocabulary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| self.capture_vocabulary(&get_settings(&self.app_handle)))
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -997,6 +1042,7 @@ impl TranscriptionManager {
         started: Instant,
         audio: Vec<f32>,
         live: Option<RunOutcome>,
+        vocabulary: &VocabularySnapshot,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1018,13 +1064,28 @@ impl TranscriptionManager {
 
         let outcome = match live {
             Some(outcome) => outcome,
-            None => self.decode_batch(audio)?,
+            None => self.decode_batch(audio, vocabulary)?,
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
             .setup
             .spoken_language(outcome.model_detected_language.as_deref());
-        let final_result = finish_text(outcome, &settings);
+        let model_family = outcome.setup.model_family.clone();
+        let model_languages = outcome.setup.languages.clone();
+        let (text, output_language) = finish_text(outcome, &settings);
+        // The live draft of the next dictation runs in the language the
+        // model heard in this one.
+        if let OutputLanguageEvidence::ModelDetected(language)
+        | OutputLanguageEvidence::Detected(language) = &output_language
+        {
+            crate::dictation_timing::note("lang", language);
+            crate::live_transcription::remember_language(language);
+        }
+        let text_language = output_language
+            .language()
+            .map(str::to_owned)
+            .or_else(|| detect_output_language(&text, &model_languages));
+        let final_result = vocabulary.correct(&text, text_language.as_deref(), &model_family);
 
         let translation_note = if settings.translate_to_english {
             " (translated)"
@@ -1061,19 +1122,23 @@ impl TranscriptionManager {
 
     /// Decode a whole clip with the loaded model, loading it first if a load
     /// is under way.
-    fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
+    fn decode_batch(&self, audio: Vec<f32>, vocabulary: &VocabularySnapshot) -> Result<RunOutcome> {
         // A cancel from here on (during the model-load wait or chunk planning
         // included) stops every run of this transcription.
         let mark = self.engine.cancel_mark();
         self.touch_activity();
-        let batch = self.batch_context(&audio)?;
+        let batch = self.batch_context(&audio, vocabulary)?;
         self.transcribe_cpp(mark, batch, audio)
     }
 
     /// Waits out any model load, then reads what a batch transcription of
     /// `audio` runs with: the loaded model, the settings, and the language
     /// resolved for it.
-    fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+    fn batch_context(
+        &self,
+        audio: &[f32],
+        vocabulary: &VocabularySnapshot,
+    ) -> Result<BatchContext> {
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
@@ -1084,7 +1149,11 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!("Model is not loaded for transcription."));
         };
 
-        let settings = get_settings(&self.app_handle);
+        let mut settings = get_settings(&self.app_handle);
+        // What the model gets as vocabulary: the shared names and the
+        // hand-typed words, most important first (transcribe.cpp drops terms
+        // from the end of the list when they exceed the model's budget).
+        settings.custom_words = vocabulary.priority_terms();
         // Validate against the model that's actually loaded (which can differ
         // from settings.selected_model when a caller loaded a specific model —
         // e.g. the --transcribe-file path's --model), not the persisted
@@ -1192,8 +1261,15 @@ impl TranscriptionManager {
                 .map_err(engine_error)?,
                 BatchDecode::Whole => {
                     let transcript = self
-                        .run_batch(mark, audio, &setup.run_options, &active_model)
+                        .run_batch(mark, audio.clone(), &setup.run_options, &active_model)
                         .map_err(engine_error)?;
+                    let transcript = self.recheck_french_as_english(
+                        mark,
+                        audio,
+                        &setup,
+                        &active_model,
+                        transcript,
+                    );
                     (vec![transcript], setup)
                 }
             };
@@ -1203,6 +1279,44 @@ impl TranscriptionManager {
             text,
             model_detected_language,
         })
+    }
+
+    /// When the model chose French on its own, run the clip again in English
+    /// and keep that run if the live draft clearly heard English. Accented
+    /// English is often decoded as French, which translates it (27 Oct).
+    fn recheck_french_as_english(
+        &self,
+        mark: CancelMark,
+        audio: Vec<f32>,
+        setup: &RunSetup,
+        active_model: &str,
+        transcript: Transcript,
+    ) -> Transcript {
+        let auto = setup.run_options.language.is_none();
+        if !auto
+            || transcript.language.as_deref() != Some("fr")
+            || !setup.languages.iter().any(|l| l == "en")
+        {
+            return transcript;
+        }
+        let retry = RunOptions {
+            language: Some("en".to_string()),
+            ..setup.run_options.clone()
+        };
+        let Ok(en) = self.run_batch(mark, audio, &retry, active_model) else {
+            return transcript;
+        };
+        let agreements = crate::live_transcription::draft_agreements(&transcript.text, &en.text);
+        debug!("lang-check: draft agreement fr/en = {:?}", agreements);
+        if agreements.is_some_and(|(fr, en)| prefer_english(fr, en)) {
+            crate::dictation_timing::note("lang_recheck", "en");
+            Transcript {
+                language: Some("en".to_string()),
+                ..en
+            }
+        } else {
+            transcript
+        }
     }
 
     /// One batch run of a transcription that began at `mark`, so a cancel
@@ -1260,7 +1374,7 @@ struct RunOutcome {
 
 /// One transcription's final text: its output language resolved, then
 /// post-processed.
-fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
+fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> (String, OutputLanguageEvidence) {
     let RunOutcome {
         setup,
         text,
@@ -1269,13 +1383,8 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
     let output_language = setup.output_language(settings, model_detected_language);
     debug!("Output language evidence: {:?}", output_language);
     // Skip fuzzy correction if the model already got the custom words.
-    post_process_transcription_text(
-        text,
-        settings,
-        setup.custom_words_prompted(),
-        &output_language,
-        &setup.languages,
-    )
+    let text = post_process_transcription_text(text, settings, &output_language, &setup.languages);
+    (text, output_language)
 }
 
 /// How every run of one transcription (each chunk, or a whole clip) is
@@ -1287,14 +1396,13 @@ struct RunSetup {
     languages: Vec<String>,
     applied_language_hint: Option<String>,
     output_was_translated: bool,
+    /// The loaded model's architecture ("whisper", "cohere_v2", …), which
+    /// vocabulary correction rules are keyed on.
+    model_family: String,
 }
 
 impl RunSetup {
     /// Custom words went to the model as vocabulary; skip fuzzy correction.
-    fn custom_words_prompted(&self) -> bool {
-        !self.run_options.vocabulary.is_empty()
-    }
-
     /// The language the runs were in. When the model decided, the language
     /// it reported (if any).
     fn spoken_language(&self, model_detected_language: Option<&str>) -> LanguageDecision {
@@ -1395,6 +1503,7 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
         languages,
         applied_language_hint,
         output_was_translated,
+        model_family: info.arch.clone(),
     }
 }
 
@@ -1594,6 +1703,12 @@ fn resolve_output_language_evidence(
     OutputLanguageEvidence::Unknown
 }
 
+/// Whether a re-run in English beats the French the model auto-detected,
+/// judged by how much of each the live draft already had on screen.
+fn prefer_english(fr_agreement: f32, en_agreement: f32) -> bool {
+    en_agreement >= 0.5 && en_agreement >= fr_agreement + 0.25
+}
+
 /// Upgrade [`OutputLanguageEvidence::Unknown`] with the language the model
 /// itself detected during the run (audio-based LID, e.g. Whisper in auto
 /// mode). Stronger evidence resolved before the run is never overridden.
@@ -1689,7 +1804,6 @@ fn transcribe_cpp_run_plan(
 fn post_process_transcription_text(
     raw: String,
     settings: &AppSettings,
-    custom_words_already_prompted: bool,
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
@@ -1699,8 +1813,10 @@ fn post_process_transcription_text(
         // consulted when it can change the outcome (built-in gated fillers).
         let output_language = match output_language {
             OutputLanguageEvidence::Unknown
-                if settings.filler_word_removal_enabled
-                    && settings.custom_filler_words.is_none() =>
+                if (settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none())
+                    || settings.spoken_formatting_enabled
+                    || settings.spoken_symbols_enabled =>
             {
                 match detect_output_language(&raw, supported_languages) {
                     Some(language) => {
@@ -1721,15 +1837,12 @@ fn post_process_transcription_text(
             None => raw,
         };
 
-        let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
-            apply_custom_words(
-                &raw,
-                &settings.custom_words,
-                settings.word_correction_threshold,
-            )
-        } else {
-            raw
-        };
+        // No sound-alike matching of the dictionary into the text (this
+        // fork's rule): on real dictations it turned ordinary French words
+        // into names ("qu'on" -> "Qwen") and cost Cohere 1.6 points of word
+        // error. Names reach a model that takes vocabulary as vocabulary,
+        // the shared corrections run after this, and a local rewrite prompt gets the list.
+        let corrected = raw;
 
         let without_fillers = remove_filler_words(
             &corrected,
@@ -1738,7 +1851,21 @@ fn post_process_transcription_text(
             settings.filler_word_removal_enabled,
         );
 
-        let text = normalize_transcription_output(&without_fillers);
+        let normalized = normalize_transcription_output(&without_fillers);
+
+        // Spoken symbols and formatting run last: the passes above split on
+        // whitespace and would flatten the line breaks formatting writes.
+        let language = output_language.language();
+        let symbolized = if settings.spoken_symbols_enabled {
+            spoken_symbols::apply(&normalized, language)
+        } else {
+            normalized
+        };
+        let text = if settings.spoken_formatting_enabled {
+            spoken_formatting::apply(&symbolized, language)
+        } else {
+            symbolized
+        };
         // Short, wordless clips often come back as just "." or "?".
         if text.chars().any(char::is_alphanumeric) {
             text
@@ -2003,6 +2130,52 @@ pub fn get_available_accelerators(tm: &TranscriptionManager) -> AvailableAcceler
 mod tests {
     use super::*;
 
+    #[test]
+    fn english_wins_only_when_the_draft_clearly_heard_it() {
+        // 2026-10-27 clip: the draft matched the English re-run, not the French.
+        assert!(prefer_english(0.15, 0.85));
+        // Genuine French: the draft agrees with the French result.
+        assert!(!prefer_english(0.9, 0.1));
+        // Both weak or close: keep what the model detected.
+        assert!(!prefer_english(0.2, 0.4));
+        assert!(!prefer_english(0.6, 0.7));
+    }
+
+    #[test]
+    fn spoken_formatting_line_breaks_survive_the_whitespace_cleanup() {
+        let settings = AppSettings::default();
+        let french = OutputLanguageEvidence::ModelDetected("fr".to_string());
+        let result = post_process_transcription_text(
+            "Bonjour, euh, Paul. À la ligne. Écris à paul arobase gmail.com.".to_string(),
+            &settings,
+            &french,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Bonjour, Paul.\nÉcris à paul@gmail.com.");
+
+        let english = OutputLanguageEvidence::ModelDetected("en".to_string());
+        let result = post_process_transcription_text(
+            "Hi, um, team. New paragraph. Tag it hashtag release.".to_string(),
+            &settings,
+            &english,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Hi, team.\n\nTag it #release.");
+
+        let off = AppSettings {
+            spoken_formatting_enabled: false,
+            spoken_symbols_enabled: false,
+            ..Default::default()
+        };
+        let result = post_process_transcription_text(
+            "Tag it hashtag release. New line.".to_string(),
+            &off,
+            &english,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Tag it hashtag release. New line.");
+    }
+
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
     }
@@ -2077,7 +2250,6 @@ mod tests {
             let result = post_process_transcription_text(
                 "学校に行きます".to_string(),
                 &settings,
-                false,
                 &evidence,
                 &languages(&["zh", "ja", "en"]),
             );
@@ -2097,7 +2269,6 @@ mod tests {
         let result = post_process_transcription_text(
             "欸我跟你说，我今天早上本来想要去咖啡厅工作，结果一打开电脑就发现，Oh my god, I forgot to charge my laptop last night.".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::ModelDetected("en".to_string()),
             &languages(&["zh", "en", "ja"]),
         );
@@ -2134,7 +2305,6 @@ mod tests {
         let result = post_process_transcription_text(
             "我們今天下午一起去學校圖書館看書，然後再去吃晚飯。".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["zh", "en", "ja"]),
         );
@@ -2156,7 +2326,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro".to_string(),
             &settings,
-            false,
             &evidence,
             &supported,
         );
@@ -2208,7 +2377,6 @@ mod tests {
         let result = post_process_transcription_text(
             "um uhm ok".to_string(),
             &settings,
-            false,
             &evidence,
             &languages(&["en", "pt"]),
         );
@@ -2228,7 +2396,6 @@ mod tests {
             "um so the weather forecast said it would probably rain throughout the whole weekend"
                 .to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["en", "pt", "es", "de"]),
         );
@@ -2249,7 +2416,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro na rua ontem de manhã quando fui ao mercado".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["en", "pt", "es", "de"]),
         );
@@ -2336,7 +2502,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro".to_string(),
             &settings,
-            false,
             &evidence,
             &supported,
         );
@@ -2411,34 +2576,21 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_correction_is_skipped_exactly_when_vocabulary_was_sent() {
+    fn dictionary_words_are_never_sound_matched_into_the_text() {
         let settings = AppSettings {
-            selected_language: "en".to_string(),
-            custom_words: vec!["Handy".to_string()],
+            selected_language: "fr".to_string(),
+            custom_words: vec!["Qwen".to_string(), "Handy".to_string()],
             ..Default::default()
         };
-        let evidence = OutputLanguageEvidence::UserSelected("en".to_string());
-        let supported = languages(&["en"]);
-
-        // The model was already prompted with the term: leave its output alone.
-        let prompted = post_process_transcription_text(
-            "i use handy every day".to_string(),
+        let evidence = OutputLanguageEvidence::UserSelected("fr".to_string());
+        let text = "c'est bien qu'on utilise handy";
+        let result = post_process_transcription_text(
+            text.to_string(),
             &settings,
-            true,
             &evidence,
-            &supported,
+            &languages(&["en", "fr"]),
         );
-        assert_eq!(prompted, "i use handy every day");
-
-        // No vocabulary sent: the fuzzy post-correction fixes the casing.
-        let corrected = post_process_transcription_text(
-            "i use handy every day".to_string(),
-            &settings,
-            false,
-            &evidence,
-            &supported,
-        );
-        assert_eq!(corrected, "i use Handy every day");
+        assert_eq!(result, text);
     }
 
     #[test]

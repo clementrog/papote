@@ -22,6 +22,14 @@ pub fn redact_text(text: &str) -> &str {
     }
 }
 
+/// A path from the settings file, with a leading `~/` as the home folder.
+pub fn expand_home(path: &str) -> std::path::PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
+        None => path.into(),
+    }
+}
+
 /// Main window's opening and minimum page size, in logical pixels.
 pub const MAIN_WINDOW_SIZE: (f64, f64) = (720.0, 600.0);
 
@@ -216,38 +224,76 @@ unsafe fn process_integrity_level(
     Ok(*GetSidSubAuthority(sid, count.saturating_sub(1)))
 }
 
-/// Centralized cancellation function that can be called from anywhere in the app.
-/// Handles cancelling both recording and transcription operations and updates UI state.
-pub fn cancel_current_operation(app: &AppHandle) {
-    info!("Initiating operation cancellation...");
-
-    // Unregister the cancel shortcut asynchronously
+/// Everything cancelling a dictation has to undo, whoever initiated it.
+///
+/// Kept separate from [`cancel_current_operation`] so the coordinator can run
+/// the identical cleanup when *it* abandons a recording, without re-queueing
+/// the Cancel command it is already handling. Skipping any of this leaves real
+/// residue: the dynamic Escape binding stays registered globally, CLI routing
+/// stays bound and lands on the next dictation, and a model the user asked to
+/// unload immediately stays resident.
+pub(crate) fn cancel_pipeline_cleanup(app: &AppHandle) {
+    // Unregister the cancel shortcut asynchronously (also drops the Secure
+    // Input fallback registration).
     shortcut::unregister_cancel_shortcut(app);
 
     // Cancel any ongoing recording
-    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-    let recording_was_active = audio_manager.is_recording();
-    audio_manager.cancel_recording();
+    if let Some(audio_manager) = app.try_state::<Arc<AudioRecordingManager>>() {
+        audio_manager.cancel_recording();
+    }
+
+    // A recording cancelled before its stop still holds the Mac awake; a
+    // stopped one's pipeline owns its hold and lets go when it returns.
+    drop(crate::idle_sleep::take_recording_hold());
+
+    let tm = app.try_state::<Arc<TranscriptionManager>>();
 
     // Abandon any live streaming transcription, and stop a transcription
     // already in progress
-    let tm = app.state::<Arc<TranscriptionManager>>();
-    tm.cancel_stream();
-    tm.cancel_transcription();
+    if let Some(tm) = &tm {
+        tm.cancel_stream();
+        tm.cancel_transcription();
+    }
 
     // Update tray icon and hide overlay
     set_tray_state(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 
-    // Unload model if immediate unload is enabled. Done before notifying the
-    // coordinator, so a recording started next always loads afresh; it
-    // doesn't wait for the cancelled work, so it never blocks this thread.
-    tm.maybe_unload_immediately("cancellation");
+    // Unload model if immediate unload is enabled
+    if let Some(tm) = &tm {
+        tm.maybe_unload_immediately("cancellation");
+    }
+
+    // A CLI override was issued for the action just cancelled; drop it so it
+    // can't silently apply to an unrelated later one.
+    if let Some(overrides) = app.try_state::<crate::settings::PostProcessOverrides>() {
+        overrides.clear();
+    }
+}
+
+/// Centralized cancellation function that can be called from anywhere in the app.
+/// Handles cancelling both recording and transcription operations and updates UI state.
+pub fn cancel_current_operation(app: &AppHandle) {
+    info!("Initiating operation cancellation...");
+    crate::dictation_timing::finish("cancelled");
+
+    // Sampled before the cleanup stops it, so the coordinator learns what was
+    // running when the user asked to cancel.
+    let recording_was_active = app.state::<Arc<AudioRecordingManager>>().is_recording();
+
+    cancel_pipeline_cleanup(app);
 
     // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
         coordinator.notify_cancel(recording_was_active);
     }
+
+    // A preview left open would hold the only copy of a transcription nobody
+    // can now deliver, while the pipeline stayed busy waiting for it. Resolving
+    // it releases the pipeline, so it must come after the cancel above: that
+    // cancel drops any press remembered for the drain, which would otherwise
+    // start a recording nothing is left to stop.
+    crate::preview_panel::cancel_pending(app);
 
     info!("Operation cancellation completed - returned to idle state");
 }

@@ -46,6 +46,9 @@ rusqlite_migration = "2.3"
 tauri-plugin-fs = "2.4.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Names the exact field a stored setting failed on, so only that field falls
+# back to its default (settings_recovery.rs).
+serde_path_to_error = "0.1"
 rdev = { git = "https://github.com/rustdesk-org/rdev" }
 anyhow = "1.0.95"
 hound = "3.5.1"
@@ -173,8 +176,20 @@ tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.
 # promises. Versions track what Tauri already pulls in.
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = "0.3"
+objc2-app-kit = { version = "0.3", features = [
+    "NSAppearance",
+    "NSWorkspace",
+    "NSRunningApplication",
+    "NSScreen",
+] }
 objc2-service-management = "0.3.2"
+# Lowering output and pausing media while recording, and listing the apps
+# that hold the microphone (adapted from Hex). Already in the tree via cpal.
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
+block2 = "0.6.2"
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # PRIMARY selection access for Shift+Insert paste (already in the tree via the clipboard plugin).

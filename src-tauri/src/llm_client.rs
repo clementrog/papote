@@ -1,6 +1,6 @@
 use crate::settings::{PostProcessApiFormat, PostProcessProvider};
 use log::{debug, error, info};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -116,6 +116,8 @@ struct ChatCompletionRequest {
     messages: Vec<ChatMessage>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
     #[serde(flatten)]
     reasoning: ReasoningParams,
@@ -124,6 +126,11 @@ struct ChatCompletionRequest {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    /// Token counts, when the endpoint reports them. Used only to tell
+    /// start-up time from writing time in the dictation timing line, so it is
+    /// kept untyped: no shape of `usage` may fail the response it rides on.
+    #[serde(default)]
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,48 +144,6 @@ struct ChatMessageResponse {
     content: Option<String>,
 }
 
-/// Output budget for Anthropic Messages requests, where `max_tokens` is
-/// required. Ample for a cleaned-up dictation.
-const ANTHROPIC_MAX_TOKENS: u32 = 4096;
-
-#[derive(Debug, Serialize)]
-struct AnthropicMessagesRequest {
-    model: String,
-    max_tokens: u32,
-    messages: Vec<ChatMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AnthropicMessagesResponse {
-    content: Vec<AnthropicContentBlock>,
-    stop_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum AnthropicContentBlock {
-    Text {
-        text: String,
-    },
-    /// Thinking and any other non-text blocks
-    #[serde(other)]
-    Other,
-}
-
-impl AnthropicMessagesResponse {
-    fn into_text(self) -> Option<String> {
-        let text: String = self
-            .content
-            .into_iter()
-            .filter_map(|block| match block {
-                AnthropicContentBlock::Text { text } => Some(text),
-                AnthropicContentBlock::Other => None,
-            })
-            .collect();
-        (!text.is_empty()).then_some(text)
-    }
-}
-
 /// Build headers for API requests based on provider type
 fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
@@ -186,14 +151,10 @@ fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<Header
     // Common headers
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(
-        REFERER,
-        HeaderValue::from_static("https://github.com/cjpais/Handy"),
-    );
-    headers.insert(
         USER_AGENT,
-        HeaderValue::from_static("Handy/1.0 (+https://github.com/cjpais/Handy)"),
+        HeaderValue::from_static(concat!(env!("APP_NAME"), "/", env!("CARGO_PKG_VERSION"))),
     );
-    headers.insert("X-Title", HeaderValue::from_static("Handy"));
+    headers.insert("X-Title", HeaderValue::from_static(env!("APP_NAME")));
 
     // Provider-specific auth headers
     if !api_key.is_empty() {
@@ -411,7 +372,18 @@ pub async fn send_chat_completion(
     disable_reasoning: bool,
 ) -> Result<Option<String>, String> {
     if provider.api_format == PostProcessApiFormat::Anthropic {
-        return send_anthropic_message(provider, api_key, model, prompt).await;
+        // The whole prompt goes as the dictation part: callers of this entry
+        // point have no fixed prefix to cache. The dictation rewrite calls
+        // `send_anthropic_message` itself with the split prompt.
+        return send_anthropic_message(
+            provider,
+            &api_key,
+            model,
+            "",
+            &prompt,
+            ANTHROPIC_GENERIC_TIMEOUT,
+        )
+        .await;
     }
 
     send_chat_completion_with_schema(
@@ -493,6 +465,7 @@ pub async fn send_chat_completion_with_schema(
         model: model.to_string(),
         messages,
         stream: false,
+        max_tokens: None,
         response_format,
         reasoning,
     };
@@ -565,6 +538,15 @@ pub async fn send_chat_completion_with_schema(
         .await
         .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
 
+    if let Some(usage) = &completion.usage {
+        if let Some(tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+            crate::dictation_timing::note("cleanup_tokens_in", tokens);
+        }
+        if let Some(tokens) = usage.get("completion_tokens").and_then(Value::as_u64) {
+            crate::dictation_timing::note("cleanup_tokens_out", tokens);
+        }
+    }
+
     let Some(choice) = completion.choices.into_iter().next() else {
         return Ok(None);
     };
@@ -579,46 +561,245 @@ pub async fn send_chat_completion_with_schema(
     Ok(choice.message.content)
 }
 
-/// Send a single-prompt request to an Anthropic Messages API (`/messages`).
-/// Used by every provider with the Anthropic format (the built-in Anthropic
-/// provider and a custom provider set to it). None of them use structured
-/// output, and thinking is off unless requested, so no reasoning fields are
-/// needed.
-async fn send_anthropic_message(
-    provider: &PostProcessProvider,
-    api_key: String,
+/// Output budget for Anthropic Messages requests, where `max_tokens` is
+/// required. Ample for a rewritten dictation: a reply that reaches it is
+/// rejected rather than pasted cut off.
+const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+
+/// Bound on an Anthropic request made through `send_chat_completion` (a custom
+/// provider set to the Anthropic format, or a history retry). Post-processing
+/// as a whole is bounded at 60 s upstream; this stays under it.
+const ANTHROPIC_GENERIC_TIMEOUT: Duration = Duration::from_secs(55);
+
+#[derive(Debug, Serialize)]
+struct AnthropicTextBlock {
+    #[serde(rename = "type")]
+    block_type: &'static str,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessage {
+    role: &'static str,
+    content: Vec<AnthropicTextBlock>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessagesRequest {
+    model: String,
+    max_tokens: u32,
+    messages: Vec<AnthropicMessage>,
+    output_config: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessagesResponse {
+    content: Vec<AnthropicContentBlock>,
+    stop_reason: Option<String>,
+    /// Kept untyped for the same reason as `ChatCompletionResponse::usage`.
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum AnthropicContentBlock {
+    Text {
+        text: String,
+    },
+    /// Thinking and any other non-text blocks
+    #[serde(other)]
+    Other,
+}
+
+impl AnthropicMessagesResponse {
+    fn into_text(self) -> Option<String> {
+        let text: String = self
+            .content
+            .into_iter()
+            .filter_map(|block| match block {
+                AnthropicContentBlock::Text { text } => Some(text),
+                AnthropicContentBlock::Other => None,
+            })
+            .collect();
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+/// The value of `name` in `NAME=value` lines (an `export ` prefix and quotes
+/// allowed; the last assignment wins, as when the file is sourced). None when
+/// the name is missing or its value is empty.
+fn env_file_value(text: &str, name: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let value = line.strip_prefix(name)?.strip_prefix('=')?;
+            let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+            Some(value.split_whitespace().next().unwrap_or("").to_string())
+        })
+        .next_back()
+        .filter(|value| !value.is_empty())
+}
+
+/// The key in a file of `NAME=value` lines (`AppSettings::anthropic_key_file`).
+/// Kept there, it stays out of `settings_store.json` and its many backups.
+/// Read on each call, so a new key applies on the next dictation. Never logged.
+pub fn key_from_file(file: &crate::settings::KeyFile) -> Option<String> {
+    let text = std::fs::read_to_string(crate::utils::expand_home(&file.path)).ok()?;
+    env_file_value(&text, &file.name)
+}
+
+/// The `thinking` value that turns thinking off for `model`. Claude Sonnet 5.5
+/// takes `between_tools` and rejects `disabled`; Claude Haiku 5.5 and older
+/// models take `disabled`. A model that can't turn it off (Claude Opus 5.5)
+/// rejects either with a 400 that names `thinking`, and is asked again
+/// without it (see `send_anthropic_message`).
+fn thinking_off(model: &str) -> Value {
+    if model.starts_with("claude-sonnet-5-5") {
+        serde_json::json!({ "type": "between_tools" })
+    } else {
+        serde_json::json!({ "type": "disabled" })
+    }
+}
+
+fn anthropic_request(
     model: &str,
-    prompt: String,
+    fixed_prompt: &str,
+    dictation: &str,
+    disable_thinking: bool,
+) -> AnthropicMessagesRequest {
+    let text = |text: String, cache_control: Option<Value>| AnthropicTextBlock {
+        block_type: "text",
+        text,
+        cache_control,
+    };
+    // An empty text block is a 400, so a prompt with nothing before the
+    // transcript sends it as one block, uncached.
+    let content = if fixed_prompt.trim().is_empty() {
+        vec![text(format!("{fixed_prompt}{dictation}"), None)]
+    } else {
+        vec![
+            text(
+                fixed_prompt.to_string(),
+                Some(serde_json::json!({ "type": "ephemeral" })),
+            ),
+            text(dictation.to_string(), None),
+        ]
+    };
+    AnthropicMessagesRequest {
+        model: model.to_string(),
+        max_tokens: ANTHROPIC_MAX_TOKENS,
+        messages: vec![AnthropicMessage {
+            role: "user",
+            content,
+        }],
+        output_config: serde_json::json!({ "effort": "low" }),
+        thinking: disable_thinking.then(|| thinking_off(model)),
+    }
+}
+
+/// Rewrite a dictation with the Anthropic Messages API (`/messages`).
+///
+/// `fixed_prompt` is the part of the prompt that is the same on every
+/// dictation. It is marked for prompt caching: it caches once it reaches the
+/// model's minimum (512 tokens on the current models) and silently does not
+/// below that. `dictation` is the rest: the transcript and whatever the prompt
+/// says after it.
+///
+/// Effort is low and thinking is asked off: a rewrite needs neither, and each
+/// costs seconds. A model that refuses thinking off (a 400 that names
+/// `thinking`) is asked once more without it, at low effort, and remembered
+/// for the rest of the process. No sampling parameter is sent: current models
+/// reject them.
+///
+/// The whole exchange, retry included, is bounded by `timeout`, so a slow or
+/// unreachable API costs the dictation at most that long. Only a complete
+/// answer is returned: a reply cut at `max_tokens`, a refusal or any other
+/// stop is an error, so the caller falls back to the transcript instead of
+/// pasting part of it.
+pub async fn send_anthropic_message(
+    provider: &PostProcessProvider,
+    api_key: &str,
+    model: &str,
+    fixed_prompt: &str,
+    dictation: &str,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    tokio::time::timeout(
+        timeout,
+        send_anthropic_message_unbounded(provider, api_key, model, fixed_prompt, dictation),
+    )
+    .await
+    .map_err(|_| format!("Anthropic request timed out after {:?}", timeout))?
+}
+
+async fn send_anthropic_message_unbounded(
+    provider: &PostProcessProvider,
+    api_key: &str,
+    model: &str,
+    fixed_prompt: &str,
+    dictation: &str,
 ) -> Result<Option<String>, String> {
     let url = format!("{}/messages", provider.base_url.trim_end_matches('/'));
-
     debug!(
         "Sending Anthropic Messages request to: {}",
         sanitized_url_for_log(&url)
     );
 
-    let request_body = AnthropicMessagesRequest {
-        model: model.to_string(),
-        max_tokens: ANTHROPIC_MAX_TOKENS,
-        messages: vec![ChatMessage {
-            role: "user".to_string(),
-            content: prompt,
-        }],
-    };
+    // This is the Messages API whatever the stored format says, so it always
+    // authenticates with `x-api-key`, never a Bearer header.
+    let mut messages_provider = provider.clone();
+    messages_provider.api_format = PostProcessApiFormat::Anthropic;
+    let client = create_client(&messages_provider, api_key)?;
+    let key = endpoint_key(provider, model);
+    let mut request = anthropic_request(model, fixed_prompt, dictation, !is_known_rejected(&key));
 
-    let response = create_client(provider, &api_key)?
+    let mut response = client
         .post(&url)
-        .json(&request_body)
+        .json(&request)
         .send()
         .await
         .map_err(|e| report_reqwest_error("HTTP request failed", &e))?;
-    let status = response.status();
+    let mut status = response.status();
     debug!(
         "Anthropic Messages response received with status {} over {:?} from {}",
         status,
         response.version(),
         sanitized_url(response.url())
     );
+
+    if status.as_u16() == 400 && request.thinking.is_some() {
+        let error_text = response
+            .text()
+            .await
+            .unwrap_or_else(|e| report_reqwest_error("Failed to read API error response", &e));
+        if !error_text.contains("thinking") {
+            return Err(format!(
+                "API request failed with status {}: {}",
+                status, error_text
+            ));
+        }
+        info!(
+            "Model '{}' rejected thinking off: {}. Retrying with adaptive thinking at low effort",
+            model, error_text
+        );
+        request.thinking = None;
+        response = client
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| report_reqwest_error("HTTP retry failed", &e))?;
+        status = response.status();
+        if status.is_success() {
+            remember_rejection(key);
+        }
+    }
 
     if !status.is_success() {
         let error_text = response
@@ -636,16 +817,73 @@ async fn send_anthropic_message(
         .await
         .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
 
-    // A response cut off at the token budget is incomplete; pasting it would
-    // silently drop the end of the dictation.
-    if message.stop_reason.as_deref() == Some("max_tokens") {
-        return Err(format!(
-            "Response was truncated at the {} token limit",
-            ANTHROPIC_MAX_TOKENS
-        ));
+    if let Some(usage) = &message.usage {
+        let tokens = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let cache_read = tokens("cache_read_input_tokens");
+        crate::dictation_timing::note(
+            "cleanup_tokens_in",
+            tokens("input_tokens") + tokens("cache_creation_input_tokens") + cache_read,
+        );
+        crate::dictation_timing::note("cleanup_tokens_cached", cache_read);
+        crate::dictation_timing::note("cleanup_tokens_out", tokens("output_tokens"));
     }
 
-    Ok(message.into_text())
+    match message.stop_reason.as_deref() {
+        Some("end_turn") | Some("stop_sequence") => Ok(message.into_text()),
+        other => Err(format!(
+            "Response did not complete (stop_reason: {})",
+            other.unwrap_or("none")
+        )),
+    }
+}
+
+/// Have the endpoint load `model` and read these messages now, generating a
+/// single token, so the real request that follows finds the model in memory
+/// and the prompt already read. The reply is discarded: a failure here only
+/// means the real request pays that cost itself. Returns the status the
+/// endpoint answered with, or an error when it did not answer at all.
+pub async fn warm_up(
+    provider: &PostProcessProvider,
+    api_key: String,
+    model: &str,
+    system_prompt: Option<String>,
+    user_content: String,
+) -> Result<reqwest::StatusCode, String> {
+    let base_url = provider.base_url.trim_end_matches('/');
+    let url = format!("{}/chat/completions", base_url);
+    let client = create_client(provider, &api_key)?;
+
+    let mut messages = Vec::new();
+    if let Some(system) = system_prompt {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: system,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: user_content,
+    });
+
+    let request_body = ChatCompletionRequest {
+        model: model.to_string(),
+        messages,
+        stream: false,
+        max_tokens: Some(1),
+        response_format: None,
+        reasoning: ReasoningParams::default(),
+    };
+
+    let response = client
+        .post(&url)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| report_reqwest_error("Warm-up request failed", &e))?;
+    let status = response.status();
+    // Drain the body so the connection closes cleanly.
+    let _ = response.bytes().await;
+    Ok(status)
 }
 
 /// Fetch available models from an OpenAI-compatible API
@@ -768,6 +1006,7 @@ mod tests {
                 content: "hi".to_string(),
             }],
             stream: false,
+            max_tokens: None,
             response_format: None,
             reasoning,
         };
@@ -950,6 +1189,128 @@ mod tests {
         assert!(!is_known_rejected(&endpoint_key(&deepseek, "other-model")));
     }
 
+    /// Serve `responses` to consecutive connections and record each request
+    /// (head and body). Connections beyond the list are refused.
+    async fn serve_responses(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length = text[..head_end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                record
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    fn request_body(raw: &str) -> Value {
+        let body = &raw[raw.find("\r\n\r\n").unwrap() + 4..];
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn anthropic(base_url: &str) -> PostProcessProvider {
+        provider("anthropic", base_url)
+    }
+
+    fn message(stop_reason: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "sig" },
+                { "type": "text", "text": text }
+            ],
+            "stop_reason": stop_reason,
+            "usage": { "input_tokens": 20, "cache_read_input_tokens": 1200, "output_tokens": 30 }
+        })
+        .to_string()
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn anthropic_request_caches_the_fixed_prompt_and_sends_no_sampling_parameters() {
+        let json = serde_json::to_value(anthropic_request("m", "Rewrite this.\n", "bonjour", true))
+            .unwrap();
+        let content = &json["messages"][0]["content"];
+        assert_eq!(json["messages"][0]["role"], "user");
+        assert_eq!(content[0]["text"], "Rewrite this.\n");
+        assert_eq!(content[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(content[1]["text"], "bonjour");
+        assert!(content[1].get("cache_control").is_none());
+        assert_eq!(json["max_tokens"], ANTHROPIC_MAX_TOKENS);
+        assert_eq!(json["output_config"]["effort"], "low");
+        assert_eq!(json["thinking"]["type"], "disabled");
+        for field in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "stream",
+            "reasoning_effort",
+            "system",
+        ] {
+            assert!(json.get(field).is_none(), "{field} must not be sent");
+        }
+
+        let json = serde_json::to_value(anthropic_request("m", "x", "y", false)).unwrap();
+        assert!(json.get("thinking").is_none());
+    }
+
+    #[test]
+    fn thinking_is_turned_off_the_way_each_model_accepts() {
+        let thinking = |model| {
+            serde_json::to_value(anthropic_request(model, "x", "y", true)).unwrap()["thinking"]
+                ["type"]
+                .clone()
+        };
+        assert_eq!(thinking("claude-sonnet-5-5"), "between_tools");
+        assert_eq!(thinking("claude-haiku-5-5"), "disabled");
+    }
+
+    #[test]
+    fn anthropic_request_without_fixed_prompt_sends_one_uncached_block() {
+        let json = serde_json::to_value(anthropic_request("m", "", "bonjour", true)).unwrap();
+        let content = json["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["text"], "bonjour");
+        assert!(content[0].get("cache_control").is_none());
+    }
+
     #[test]
     fn anthropic_format_uses_api_key_headers() {
         let headers = build_headers(
@@ -968,39 +1329,200 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_request_carries_required_max_tokens() {
-        let request = AnthropicMessagesRequest {
-            model: "claude-haiku".to_string(),
-            max_tokens: ANTHROPIC_MAX_TOKENS,
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: "hi".to_string(),
-            }],
-        };
-        let json = serde_json::to_value(&request).unwrap();
-        assert_eq!(json["max_tokens"], ANTHROPIC_MAX_TOKENS);
-        assert_eq!(json["messages"][0]["role"], "user");
-        assert!(json.get("stream").is_none());
-        assert!(json.get("reasoning_effort").is_none());
-    }
-
-    #[test]
     fn anthropic_response_keeps_only_text_blocks() {
         let response: AnthropicMessagesResponse = serde_json::from_str(
-            r#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Hello"},{"type":"text","text":" world"}]}"#,
+            r#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Hello"},{"type":"text","text":" world"}],"stop_reason":"end_turn"}"#,
         )
         .unwrap();
         assert_eq!(response.into_text().as_deref(), Some("Hello world"));
 
-        let empty: AnthropicMessagesResponse = serde_json::from_str(r#"{"content":[]}"#).unwrap();
-        assert_eq!(empty.into_text(), None);
+        let blank: AnthropicMessagesResponse =
+            serde_json::from_str(r#"{"content":[{"type":"text","text":"  \n"}]}"#).unwrap();
+        assert_eq!(blank.into_text(), None);
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_returns_the_text_of_a_complete_answer() {
+        let (base_url, seen) =
+            serve_responses(vec![("200 OK", message("end_turn", "- Point un"))]).await;
+        let result = send_anthropic_message(
+            &anthropic(&base_url),
+            "test-key",
+            "claude-test-complete",
+            "Prompt:\n",
+            "point un",
+            LONG,
+        )
+        .await;
+        assert_eq!(result, Ok(Some("- Point un".to_string())));
+
+        let raw = seen.lock().unwrap()[0].clone();
+        let head = raw[..raw.find("\r\n\r\n").unwrap()].to_ascii_lowercase();
+        assert!(head.starts_with("post /messages "), "{head}");
+        assert!(head.contains("x-api-key: test-key"), "{head}");
+        assert!(head.contains("anthropic-version: 2023-06-01"));
+        assert!(!head.contains("authorization"));
+        let body = request_body(&raw);
+        assert_eq!(body["model"], "claude-test-complete");
+        assert_eq!(body["messages"][0]["content"][1]["text"], "point un");
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_rejects_answers_that_did_not_complete() {
+        for stop_reason in ["max_tokens", "refusal", "pause_turn"] {
+            let (base_url, _) =
+                serve_responses(vec![("200 OK", message(stop_reason, "- Point"))]).await;
+            let result = send_anthropic_message(
+                &anthropic(&base_url),
+                "k",
+                "claude-test-incomplete",
+                "P:\n",
+                "t",
+                LONG,
+            )
+            .await;
+            assert!(
+                matches!(&result, Err(e) if e.contains(stop_reason)),
+                "{stop_reason}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_fails_on_an_error_status() {
+        for status in [
+            "500 Internal Server Error",
+            "529 Overloaded",
+            "401 Unauthorized",
+        ] {
+            let (base_url, _) =
+                serve_responses(vec![(status, r#"{"type":"error"}"#.to_string())]).await;
+            let result = send_anthropic_message(
+                &anthropic(&base_url),
+                "k",
+                "claude-test-status",
+                "P:\n",
+                "t",
+                LONG,
+            )
+            .await;
+            assert!(result.is_err(), "{status}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_gives_up_at_the_timeout() {
+        // Accepts the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let started = std::time::Instant::now();
+        let result = send_anthropic_message(
+            &anthropic(&format!("http://{address}")),
+            "k",
+            "claude-test-timeout",
+            "P:\n",
+            "t",
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(e) if e.contains("timed out")),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_fails_fast_when_nothing_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let result = send_anthropic_message(
+            &anthropic(&format!("http://{address}")),
+            "k",
+            "claude-test-refused",
+            "P:\n",
+            "t",
+            LONG,
+        )
+        .await;
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_retries_without_thinking_when_the_model_refuses_it_off() {
+        let model = "claude-test-thinking-required";
+        let (base_url, seen) = serve_responses(vec![
+            (
+                "400 Bad Request",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: 'disabled' is not supported for this model"}}"#.to_string(),
+            ),
+            ("200 OK", message("end_turn", "ok")),
+            ("200 OK", message("end_turn", "again")),
+        ])
+        .await;
+        let provider = anthropic(&base_url);
+        let result = send_anthropic_message(&provider, "k", model, "P:\n", "t", LONG).await;
+        assert_eq!(result, Ok(Some("ok".to_string())));
+        assert!(is_known_rejected(&endpoint_key(&provider, model)));
+
+        let result = send_anthropic_message(&provider, "k", model, "P:\n", "t", LONG).await;
+        assert_eq!(result, Ok(Some("again".to_string())));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(request_body(&seen[0])["thinking"]["type"], "disabled");
+        assert!(request_body(&seen[1]).get("thinking").is_none());
+        assert!(
+            request_body(&seen[2]).get("thinking").is_none(),
+            "the rejection is remembered: no doomed first attempt"
+        );
+        assert_eq!(request_body(&seen[1])["output_config"]["effort"], "low");
+    }
+
+    #[tokio::test]
+    async fn anthropic_message_does_not_retry_a_400_about_something_else() {
+        let (base_url, seen) = serve_responses(vec![(
+            "400 Bad Request",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"model: not found"}}"#.to_string(),
+        )])
+        .await;
+        let result = send_anthropic_message(
+            &anthropic(&base_url),
+            "k",
+            "claude-test-bad-model",
+            "P:\n",
+            "t",
+            LONG,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn env_file_value_reads_one_named_key() {
+        let text = "# keys\nMY_KEY2=wrong\nexport MY_KEY=\"sk-ant-x\"\nOTHER=y\n";
+        assert_eq!(env_file_value(text, "MY_KEY").as_deref(), Some("sk-ant-x"));
+        assert_eq!(
+            env_file_value("MY_KEY='sk-ant-y'  \n", "MY_KEY").as_deref(),
+            Some("sk-ant-y")
+        );
+        assert_eq!(env_file_value("MY_KEY=\n", "MY_KEY"), None);
+        assert_eq!(env_file_value("MY_KEY=\"\"\n", "MY_KEY"), None);
+        assert_eq!(env_file_value("# MY_KEY=z\n", "MY_KEY"), None);
+        assert_eq!(env_file_value("", "MY_KEY"), None);
     }
 
     #[tokio::test]
     async fn anthropic_format_parses_messages_response() {
         let base_url = serve_one_response(
             "200 OK",
-            r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"Cleaned text"}]}"#,
+            r#"{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Cleaned text"}]}"#,
         )
         .await;
         let result = send_chat_completion(
@@ -1047,6 +1569,6 @@ mod tests {
             true,
         )
         .await;
-        assert!(result.unwrap_err().contains("truncated"));
+        assert!(result.unwrap_err().contains("max_tokens"));
     }
 }

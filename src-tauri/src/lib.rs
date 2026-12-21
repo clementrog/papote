@@ -9,22 +9,30 @@ mod chinese_script;
 pub mod cli;
 mod clipboard;
 mod commands;
+mod dictation_environment;
+mod dictation_timing;
 pub mod engine_supervisor;
 mod helpers;
+mod idle_sleep;
 mod input;
 mod language_detection;
 mod languages;
+mod live_transcription;
 mod llm_client;
 mod managers;
 mod memory;
+mod microphone_activity;
 mod notices;
 mod overlay;
 mod paste_tx;
 pub mod portable;
+mod preview_focus;
+mod preview_panel;
 #[cfg(target_os = "linux")]
 mod primary_selection;
 mod secure_input;
 mod settings;
+mod settings_recovery;
 mod shortcut;
 mod signal_handle;
 mod system_languages;
@@ -33,6 +41,7 @@ mod transcription_hook;
 mod tray;
 mod tray_i18n;
 mod utils;
+mod vocabulary;
 pub mod webkit_renderer;
 
 pub use cli::CliArgs;
@@ -396,6 +405,20 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
+    // The overlay reports the first frame it paints for a recording, so the
+    // timing line measures trigger-to-pixels, not trigger-to-request.
+    app_handle.listen("overlay-painted", |_| {
+        dictation_timing::mark("overlay_painted");
+    });
+    // Timing lines also go to their own small file: the app log is capped at
+    // 500 KB, which at debug level is a handful of dictations.
+    match app_handle.path().app_log_dir() {
+        Ok(dir) => dictation_timing::set_file(dir.join("timing.log")),
+        Err(e) => log::warn!("No log directory for the timing file: {e}"),
+    }
+
+    // Create the editable pre-paste preview window (hidden by default)
+    preview_panel::create_preview_panel(app_handle);
 }
 
 #[tauri::command]
@@ -684,6 +707,12 @@ pub fn run(cli_args: CliArgs) {
     // Detect portable mode before anything else
     portable::init();
 
+    // `--microphone-apps`: a read-only report for a check before a test
+    // recording. It needs no app, window or settings, so answer before Tauri.
+    if cli_args.microphone_apps {
+        std::process::exit(microphone_activity::print_report(cli_args.json));
+    }
+
     // Parse console logging directives from RUST_LOG, falling back to info-level logging
     // when the variable is unset
     let console_filter = build_console_filter();
@@ -736,6 +765,10 @@ pub fn run(cli_args: CliArgs) {
             shortcut::suspend_all_bindings,
             shortcut::resume_all_bindings,
             shortcut::change_mute_while_recording_setting,
+            shortcut::change_lower_volume_instead_of_mute_setting,
+            shortcut::change_pause_media_while_recording_setting,
+            shortcut::get_browser_pause_permission,
+            shortcut::request_browser_pause_permission,
             shortcut::change_append_trailing_space_setting,
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_vad_enabled_setting,
@@ -743,6 +776,8 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_vad_backend_setting,
             shortcut::change_filler_word_removal_enabled_setting,
             shortcut::change_chinese_script_setting,
+            shortcut::change_spoken_formatting_enabled_setting,
+            shortcut::change_spoken_symbols_enabled_setting,
             shortcut::change_app_language_setting,
             shortcut::change_update_checks_setting,
             shortcut::change_show_whats_new_on_update_setting,
@@ -761,6 +796,10 @@ pub fn run(cli_args: CliArgs) {
             show_main_window_command,
             is_no_tray_flag_set,
             commands::cancel_operation,
+            commands::preview::preview_paste,
+            commands::preview::preview_copy,
+            commands::preview::preview_cancel,
+            commands::preview::preview_pending,
             commands::is_portable,
             commands::is_update_checks_locked,
             commands::get_app_dir_path,
@@ -914,10 +953,35 @@ pub fn run(cli_args: CliArgs) {
     // instance instead.
     if !headless_mode {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            log::info!("single_instance handler fired with args: {:?}", args);
+            if let Some(pressed_at) = crate::cli::cli_value(&args, "--pressed-at")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                dictation_timing::key_pressed_at(pressed_at);
+            }
             if args.iter().any(|a| a == "--toggle-transcription") {
-                signal_handle::send_transcription_input(app, "transcribe", "CLI");
+                signal_handle::send_transcription_input(app, "transcribe", "CLI", None);
             } else if args.iter().any(|a| a == "--toggle-post-process") {
-                signal_handle::send_transcription_input(app, "transcribe_with_post_process", "CLI");
+                // `--prompt-id` / `--provider` / `--model` are runtime-only
+                // routing for THIS action: they ride along with the input, get
+                // bound to the recording it starts, and never touch the
+                // settings store (see AGENTS.md, "CLI Parameters"). They mean
+                // nothing without post-processing, so they are read only on
+                // this branch.
+                let route = crate::settings::PostProcessOverride {
+                    prompt_id: crate::cli::cli_value(&args, "--prompt-id"),
+                    provider_id: crate::cli::cli_value(&args, "--provider"),
+                    model: crate::cli::cli_value(&args, "--model"),
+                };
+                if !route.is_empty() {
+                    log::info!("post-process routing for this action: {:?}", route);
+                }
+                signal_handle::send_transcription_input(
+                    app,
+                    "transcribe_with_post_process",
+                    "CLI",
+                    Some(route).filter(|r| !r.is_empty()),
+                );
             } else if args.iter().any(|a| a == "--cancel") {
                 crate::utils::cancel_current_operation(app);
             } else {
@@ -1020,7 +1084,7 @@ pub fn run(cli_args: CliArgs) {
             // for portable mode (redirects WebView2 cache to portable Data dir)
             let mut win_builder =
                 tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("/".into()))
-                    .title("Handy")
+                    .title(env!("APP_NAME"))
                     .inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
                     .min_inner_size(utils::MAIN_WINDOW_SIZE.0, utils::MAIN_WINDOW_SIZE.1)
                     .resizable(true)
@@ -1103,6 +1167,12 @@ pub fn run(cli_args: CliArgs) {
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            app.manage(preview_focus::PreviewFocus::default());
+            app.manage(preview_panel::PreviewSession::default());
+            app.manage(settings::PostProcessOverrides::default());
+
+            // Give the live-subtitle bridge an app handle for emitting events.
+            live_transcription::init(&app_handle);
 
             initialize_core_logic(&app_handle);
 
@@ -1144,12 +1214,19 @@ pub fn run(cli_args: CliArgs) {
             // Handy wasn't running, so no single-instance callback handles this flag; do it here (#2554).
             // Must stay at the end of setup(): recording starts immediately and needs the managers, tray and overlay.
             if cli_args.toggle_transcription {
-                signal_handle::send_transcription_input(&app_handle, "transcribe", "CLI");
+                signal_handle::send_transcription_input(&app_handle, "transcribe", "CLI", None);
             } else if cli_args.toggle_post_process {
+                // Same runtime-only routing as the single-instance path.
+                let route = crate::settings::PostProcessOverride {
+                    prompt_id: cli_args.prompt_id.clone(),
+                    provider_id: cli_args.provider.clone(),
+                    model: cli_args.model.clone(),
+                };
                 signal_handle::send_transcription_input(
                     &app_handle,
                     "transcribe_with_post_process",
                     "CLI",
+                    Some(route).filter(|r| !r.is_empty()),
                 );
             }
 
@@ -1215,10 +1292,14 @@ pub fn run(cli_args: CliArgs) {
             }
             show_main_window(app);
         }
-        // No transcription teardown on exit: transcribe.cpp runs only in the
-        // worker process, which exits by itself as soon as this process's end
-        // of its stdin closes, even if it is hung. Waiting on an unload here
-        // could block quitting behind a hung model load.
+        tauri::RunEvent::Exit => {
+            // Put back a lowered or muted output and paused media first: a
+            // quit mid-recording would otherwise leave them that way.
+            dictation_environment::restore_before_exit();
+            // No transcription teardown: transcribe.cpp runs only in the
+            // worker process, which exits by itself as soon as this process's
+            // end of its stdin closes, even if it is hung.
+        }
         _ => {}
     });
 }

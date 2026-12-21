@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Kunne ikke indstille genvej: {{error}}"
+          "set": "Kunne ikke indstille genvej: {{error}}",
+          "stop": "Kunne ikke stoppe genvejsoptagelsen: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Opret prompt",
         "cancel": "Annuller",
         "selectToEdit": "Vælg en prompt ovenfor for at se og redigere dens detaljer.",
-        "createFirst": "Klik på 'Opret ny prompt' ovenfor for at oprette din første efterbehandlingsprompt."
+        "createFirst": "Klik på 'Opret ny prompt' ovenfor for at oprette din første efterbehandlingsprompt.",
+        "previewBeforePaste": "Gennemse i et forhåndsvisningsvindue før indsættelse"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "Sådan løser du det",
     "recorderBlocked": "Genveje kan ikke optages lige nu — macOS Secure Input blokerer tastehændelser. Løs advarslen om Secure Input først.",
     "dismiss": "Afvis"
+  },
+  "preview": {
+    "title": "Gennemse før indsættelse",
+    "finalLabel": "Endelig tekst",
+    "showRaw": "Vis rå transskription",
+    "hideRaw": "Skjul rå transskription",
+    "words": "{{count}} ord",
+    "lines": "{{count}} linjer",
+    "tokens": "~{{count}} tokens",
+    "paste": "Indsæt",
+    "copy": "Kopiér",
+    "copied": "Kopieret",
+    "cancel": "Annullér",
+    "hint": "Redigér frit · ⌘↵ for at indsætte · Esc for at annullere"
   }
 }

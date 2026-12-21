@@ -326,10 +326,13 @@ impl TranscriptionJobManager {
             return Ok(JobEnd::Cancelled);
         }
 
+        let vocabulary = tm.capture_vocabulary(&crate::settings::get_settings(&self.app));
         let processed = tauri::async_runtime::block_on(process_transcription_output(
             &self.app,
             &text,
             entry.post_process_requested,
+            crate::actions::OverrideScope::HistoryRetry,
+            &vocabulary,
         ));
         // Post-processing can take a while; a cancel during it still wins.
         if cancelled.load(Ordering::Acquire) {

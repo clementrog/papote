@@ -1,0 +1,182 @@
+/* Light, TTFW-aligned glass. The window supplies the real blur (native
+   vibrancy) and the drop shadow; the panel fills the window edge to edge, so
+   nothing is drawn outside it and nothing can be cropped. */
+:root {
+  color-scheme: light;
+  --pv-text: #1b1c1f;
+  --pv-text-supporting: #5e6066;
+  --pv-hairline: rgb(27 28 31 / 8%);
+  --pv-hover: rgb(27 28 31 / 5%);
+  --pv-primary: #1b1c1f;
+}
+
+.preview-panel {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+  /* A light veil over the native blur keeps text contrast steady on any
+     background. The inset lines are the glass edge and its top highlight. */
+  background: rgb(255 255 255 / 40%);
+  box-shadow:
+    inset 0 0 0 0.5px rgb(27 28 31 / 12%),
+    inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 -1px 0 rgb(255 255 255 / 25%);
+  color: var(--pv-text);
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    "SF Pro Text",
+    sans-serif;
+  font-size: 13px;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+.preview-panel.is-mounted {
+  opacity: 1;
+}
+
+/* No title bar: the top padding and the empty footer middle are the drag area. */
+.preview-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 24px;
+  z-index: 1;
+}
+
+/* ---- Editor ---- */
+.preview-editor {
+  flex: 1;
+  min-height: 0;
+  padding: 24px 28px 16px;
+  box-sizing: border-box;
+}
+
+.preview-editor .cm-editor {
+  height: 100%;
+  background: transparent;
+  font-size: 15px;
+}
+
+.preview-editor .cm-editor.cm-focused {
+  outline: none;
+}
+
+.preview-editor .cm-scroller {
+  font-family: inherit;
+  line-height: 24px;
+  overflow: auto;
+  /* Scrolling still works; no drawn scrollbar. */
+  scrollbar-width: none;
+}
+
+.preview-editor .cm-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.preview-editor .cm-content {
+  padding: 0;
+  caret-color: var(--pv-text);
+}
+
+.preview-editor .cm-cursor {
+  border-left: 1.5px solid var(--pv-text);
+}
+
+.preview-editor .cm-selectionBackground,
+.preview-editor .cm-focused .cm-selectionBackground {
+  background: rgb(27 28 31 / 14%);
+}
+
+.preview-editor .cm-line {
+  padding: 0 0 4px;
+}
+
+.preview-editor .cm-line.cm-h {
+  font-weight: 600;
+}
+
+.preview-editor .cm-line.cm-li {
+  /* Hanging indent: wrapped bullet text lines up under the first character. */
+  padding-left: 16px;
+  text-indent: -16px;
+}
+
+.preview-editor .cm-line.cm-blank {
+  height: 16px;
+  padding: 0;
+}
+
+.preview-editor .cm-bullet {
+  display: inline-block;
+  width: 16px;
+  text-indent: 0;
+  color: var(--pv-text-supporting);
+}
+
+/* ---- Footer ---- */
+.preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 52px;
+  padding: 0 12px 0 28px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  border-top: 1px solid var(--pv-hairline);
+}
+
+.preview-spacer {
+  flex: 1;
+  align-self: stretch;
+}
+
+.preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pv-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: default;
+}
+
+.preview-btn:hover {
+  background: var(--pv-hover);
+}
+
+.preview-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgb(27 28 31 / 12%);
+}
+
+.preview-btn-primary {
+  margin-left: 4px;
+  background: var(--pv-primary);
+  color: #fff;
+}
+
+.preview-btn-primary:hover {
+  background: #34363c;
+}
+
+.preview-key {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 60%);
+}

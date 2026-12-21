@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "ショートカットを設定できませんでした: {{error}}"
+          "set": "ショートカットを設定できませんでした: {{error}}",
+          "stop": "ショートカットの記録を停止できませんでした: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "プロンプトを作成",
         "cancel": "キャンセル",
         "selectToEdit": "上からプロンプトを選択して、詳細を表示・編集します。",
-        "createFirst": "上の「新しいプロンプトを作成」をクリックして、最初の後処理プロンプトを作成してください。"
+        "createFirst": "上の「新しいプロンプトを作成」をクリックして、最初の後処理プロンプトを作成してください。",
+        "previewBeforePaste": "貼り付け前にプレビューウィンドウで確認する"
       }
     },
     "history": {
@@ -982,8 +984,8 @@
     }
   },
   "overlay": {
-    "transcribing": "文字起こし中…",
-    "processing": "処理中…",
+    "transcribing": "文字起こし中...",
+    "processing": "処理中...",
     "loadingModel": "モデルを読み込み中…"
   },
   "secureInput": {
@@ -996,5 +998,19 @@
     "learnMore": "解決方法",
     "recorderBlocked": "現在ショートカットを記録できません。macOS の Secure Input がキーイベントをブロックしています。先に Secure Input の警告を解消してください。",
     "dismiss": "閉じる"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

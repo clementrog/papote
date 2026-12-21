@@ -1,4 +1,6 @@
-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy};
+use super::{
+    AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy, READY_ZERO_FALLBACK,
+};
 use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
 use handy_recorder::{AudioChunk, Sink};
 use std::sync::{mpsc, Arc, Mutex};
@@ -38,7 +40,7 @@ const FRAME: usize = 4;
 
 struct Harness {
     sink: CaptureSink,
-    ready: mpsc::Receiver<()>,
+    ready: mpsc::Receiver<bool>,
     fed: Arc<Mutex<Vec<f32>>>,
     hangover: Arc<Mutex<Option<usize>>>,
     resets: Arc<Mutex<usize>>,
@@ -84,16 +86,36 @@ fn chunk(samples: &[f32], valid_frames: usize) -> AudioChunk<'_> {
 }
 
 #[test]
-fn readiness_fires_once_on_the_first_chunk() {
+fn readiness_fires_once_on_the_first_sound() {
     let mut h = harness(VadPolicy::Disabled);
     assert!(h.ready.try_recv().is_err());
 
-    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
-    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    h.sink.process_chunk(chunk(&[0.25; FRAME], FRAME));
+    h.sink.process_chunk(chunk(&[0.25; FRAME], FRAME));
 
-    assert!(h.ready.try_recv().is_ok());
-    // The sender is gone after the first chunk, so a second signal can't come.
+    assert_eq!(h.ready.try_recv(), Ok(true));
+    // The sender is gone after the first sound, so a second signal can't come.
     assert_eq!(h.ready.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn silent_input_is_reported_as_not_live_then_live_once_sound_arrives() {
+    let mut h = harness(VadPolicy::Disabled);
+    // Exact zeros, like a MacBook microphone with the lid closed. Nothing is
+    // reported before the fallback delay, then "ready, but silent".
+    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    assert!(h.ready.try_recv().is_err());
+    std::thread::sleep(READY_ZERO_FALLBACK + std::time::Duration::from_millis(5));
+    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    assert_eq!(h.ready.try_recv(), Ok(false));
+
+    // Still silent: no second report.
+    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    assert!(h.ready.try_recv().is_err());
+
+    // Real input arrives later in the same recording.
+    h.sink.process_chunk(chunk(&[0.25; FRAME], FRAME));
+    assert_eq!(h.ready.try_recv(), Ok(true));
 }
 
 #[test]

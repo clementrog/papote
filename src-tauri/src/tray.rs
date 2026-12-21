@@ -616,9 +616,9 @@ pub fn tray_tooltip() -> String {
 
 fn version_label() -> String {
     if cfg!(debug_assertions) {
-        format!("Handy v{} (Dev)", env!("CARGO_PKG_VERSION"))
+        concat!(env!("APP_NAME"), " v", env!("CARGO_PKG_VERSION"), " (Dev)").to_string()
     } else {
-        format!("Handy v{}", env!("CARGO_PKG_VERSION"))
+        concat!(env!("APP_NAME"), " v", env!("CARGO_PKG_VERSION")).to_string()
     }
 }
 
@@ -849,7 +849,41 @@ pub fn recreate_tray_icon(app: &AppHandle) {
     }
 }
 
+/// Final text of the latest dictation when it did not reach the history
+/// database (audio not saved, or the save failed). "Copy Last Transcript" hands
+/// it back from here, so a failed save can never make the menu item return the
+/// dictation before it. Replaced by the next dictation; gone when Handy quits.
+static UNSAVED_LAST_TRANSCRIPT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Records the text the latest dictation produced. `in_history` must be true
+/// only when this transcript's history entry was written successfully.
+pub fn remember_last_transcript(text: &str, in_history: bool) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut unsaved = UNSAVED_LAST_TRANSCRIPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *unsaved = if in_history {
+        None
+    } else {
+        Some(text.to_string())
+    };
+}
+
 pub fn copy_last_transcript(app: &AppHandle) {
+    let unsaved = UNSAVED_LAST_TRANSCRIPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(text) = unsaved {
+        match app.clipboard().write_text(text) {
+            Ok(()) => info!("Copied last transcript (not in history) to clipboard via tray."),
+            Err(err) => error!("Failed to copy last transcript to clipboard: {}", err),
+        }
+        return;
+    }
+
     let history_manager = app.state::<Arc<HistoryManager>>();
     let entry = match history_manager.get_latest_completed_entry() {
         Ok(Some(entry)) => entry,
@@ -1028,6 +1062,28 @@ mod tests {
             language_menu(&settings("auto", "en"), &model("en", false), true),
             None
         );
+    }
+
+    #[test]
+    fn unsaved_transcript_is_kept_until_a_dictation_reaches_history() {
+        let unsaved = || {
+            super::UNSAVED_LAST_TRANSCRIPT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+
+        // The save failed: the menu item must hand back this text.
+        super::remember_last_transcript("first", false);
+        assert_eq!(unsaved().as_deref(), Some("first"));
+
+        // An empty result (nothing was said) does not replace it.
+        super::remember_last_transcript("  ", false);
+        assert_eq!(unsaved().as_deref(), Some("first"));
+
+        // The next dictation reached History: History is the source again.
+        super::remember_last_transcript("second", true);
+        assert_eq!(unsaved(), None);
     }
 
     fn build_entry(transcription: &str, post_processed: Option<&str>) -> HistoryEntry {

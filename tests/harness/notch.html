@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Notch overlay harness</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #d9dee7;
+      }
+      /* Stand-in for the menu bar, so the black card has something to sit on. */
+      #menubar {
+        position: fixed;
+        inset: 0 0 auto 0;
+        background: rgb(255 255 255 / 45%);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="menubar"></div>
+    <div id="root"></div>
+    <script type="module" src="./notch.tsx"></script>
+  </body>
+</html>

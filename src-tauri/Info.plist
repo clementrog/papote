@@ -3,6 +3,12 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Request microphone access to transcribe audio locally</string>
+  <string>Listens while you dictate. Your voice is turned into text on this Mac and never uploaded</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Speech recognition powers optional on-device live draft subtitles while recording</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Listens to the browser's sound level, never records it, to pause it while you dictate and play it again only if the pause worked</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Pauses Music, Spotify or VLC while you dictate and plays them again afterwards</string>
 </dict>
 </plist>

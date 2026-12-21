@@ -208,6 +208,9 @@ Handy supports command-line parameters on all platforms for integration with scr
 | `--toggle-transcription` | Toggle recording on/off; starts it if Handy isn't running                               |
 | `--toggle-post-process`  | Toggle recording with post-processing on/off                                            |
 | `--cancel`               | Cancel the current operation on a running instance                                      |
+| `--prompt-id <ID>`       | Route the next post-process action to this prompt                                       |
+| `--provider <ID>`        | Use this post-process provider for the next action                                      |
+| `--model <ID>`           | Use this post-process model for the next action                                         |
 | `--start-hidden`         | Launch without showing the main window (honored even with `--no-tray`)                  |
 | `--no-tray`              | Launch without system tray (closing the window quits; on macOS Handy stays in the Dock) |
 | `--debug`                | Enable debug mode with verbose (Trace) logging                                          |
@@ -259,3 +262,19 @@ See the [Troubleshooting](README.md#troubleshooting) section in README.md.
 - **Full contributor workflow:** [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Commits:** Use conventional commit prefixes (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`). Focus the message on _why_, not _what_.
+
+## This fork
+
+This repository is an independent app built on [Handy](https://github.com/cjpais/Handy). Upstream's sections above stay as they are, so this section and the README are the only documents to merge by hand when pulling upstream.
+
+- **Name.** The product name, bundle identifier and update channel are set only in `src-tauri/tauri.conf.json`. `build.rs` hands them to Rust (`env!("APP_NAME")`, `env!("APP_IDENTIFIER")`) and `vite.config.ts` to the frontend (`src/lib/brand.ts`). Never write the name anywhere else
+- **Texts.** Locale files keep the word "Handy": the app swaps in its own name when it loads them (`withAppName`) and `build.rs` does the same for the tray. A text that must really name Handy takes it as `{{upstream}}`
+- **Artwork.** The Handy name, logo and icon are not open source and must never ship here. The app icon and tray icons come from `src-tauri/icons/source/*.svg`: `bunx tauri icon src-tauri/icons/source/icon.svg`, and `-p 64` for the tray PNGs in `src-tauri/resources`. `HandyHand`, `HandyMascot` and `HandyTextLogo` keep upstream's file names but hold this app's own drawings
+- **Updates.** No update channel: the updater has no endpoint, so its button, setting and tray item stay hidden. Never point it at Handy's releases, which would replace this app with Handy
+- **Nothing personal in the code.** No name, word, prompt, path or key of anyone who works on it. What one person needs goes in their own settings file: `custom_words`, `vocabulary_corrections`, `shared_vocabulary_path`, `anthropic_key_file`, and prompts with `rewrite_triggers` or `${vocabulary}` (filled only for a model on this computer). Private notes for agents go in `CLAUDE.local.md`, which git ignores
+- **Another identity on one Mac.** `bun run tauri build --config <file.json>` with another `productName`, `identifier` and `mainBinaryName` builds the same code as a separate app, with its own settings folder
+- This fork never sound-matches dictionary words into the transcript (upstream does it for models that take no vocabulary, such as Cohere): it turned "qu'on" into "Qwen". Names go to models as vocabulary, then through the personal corrections and the rewrite prompt
+- Dictation failures show the notch's one-line message; upstream's notices are raised without the overlay so the two don't stack. The cancel key keeps the fork's per-backend registration, not upstream's reconcile
+- `handy --microphone-apps --json` lists, read-only, the apps holding the microphone and the apps with an open output. Check it before a test recording on a Mac someone is using
+- Don't switch a Mac someone is using to the `handy_keys` keyboard backend: its session-wide event tap can freeze every key and click
+- Release for macOS: see [docs/release-macos.md](docs/release-macos.md)

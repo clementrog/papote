@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 
 import ModelSelector from "../model-selector";
+import { HAS_UPDATE_CHANNEL } from "@/lib/brand";
 import UpdateChecker from "../update-checker";
 import NoticeChip from "./NoticeChip";
 import TranscriptionStatus from "./TranscriptionStatus";
@@ -38,8 +39,12 @@ const Footer: React.FC<FooterProps> = ({ onShowHistory }) => {
         <div className="flex items-center gap-3">
           {/* Update Status */}
           <div className="flex items-center gap-1">
-            <UpdateChecker />
-            <span>•</span>
+            {HAS_UPDATE_CHANNEL && (
+              <>
+                <UpdateChecker />
+                <span>•</span>
+              </>
+            )}
             {/* eslint-disable-next-line i18next/no-literal-string */}
             <span>v{version}</span>
           </div>

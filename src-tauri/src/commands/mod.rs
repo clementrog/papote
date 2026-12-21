@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod history;
 pub mod models;
+pub mod preview;
 pub mod transcription;
 
 use crate::settings::{

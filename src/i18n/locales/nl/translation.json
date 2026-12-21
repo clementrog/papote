@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Instellen van sneltoets mislukt: {{error}}"
+          "set": "Instellen van sneltoets mislukt: {{error}}",
+          "stop": "Kan het opnemen van de sneltoets niet stoppen: {{error}}"
         }
       },
       "language": {
@@ -689,7 +690,8 @@
         "createPrompt": "Prompt maken",
         "cancel": "Annuleren",
         "selectToEdit": "Selecteer hierboven een prompt om de details te bekijken en te bewerken.",
-        "createFirst": "Klik hierboven op 'Nieuwe prompt maken' om je eerste naverwerkingsprompt aan te maken."
+        "createFirst": "Klik hierboven op 'Nieuwe prompt maken' om je eerste naverwerkingsprompt aan te maken.",
+        "previewBeforePaste": "Controleren in een voorbeeldvenster voor het plakken"
       }
     },
     "history": {
@@ -996,5 +998,19 @@
     "learnMore": "Hoe je dit oplost",
     "recorderBlocked": "Sneltoetsen kunnen nu niet worden opgenomen — Secure Input van macOS blokkeert toetsgebeurtenissen. Los eerst de Secure Input-waarschuwing op.",
     "dismiss": "Sluiten"
+  },
+  "preview": {
+    "title": "Controleren voor invoegen",
+    "finalLabel": "Definitieve tekst",
+    "showRaw": "Ruwe transcriptie tonen",
+    "hideRaw": "Ruwe transcriptie verbergen",
+    "words": "{{count}} woorden",
+    "lines": "{{count}} regels",
+    "tokens": "~{{count}} tokens",
+    "paste": "Plakken",
+    "copy": "Kopiëren",
+    "copied": "Gekopieerd",
+    "cancel": "Annuleren",
+    "hint": "Vrij bewerken · ⌘↵ om te plakken · Esc om te annuleren"
   }
 }

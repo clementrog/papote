@@ -351,7 +351,8 @@
           }
         },
         "errors": {
-          "set": "Failed to set shortcut: {{error}}"
+          "set": "Failed to set shortcut: {{error}}",
+          "stop": "Couldn't stop shortcut capture: {{error}}"
         }
       },
       "language": {
@@ -463,6 +464,21 @@
       "volume": {
         "title": "Volume",
         "description": "Adjust the volume of audio feedback sounds"
+      },
+      "lowerVolumeInsteadOfMute": {
+        "label": "Lower Instead of Mute",
+        "description": "While recording, lower system audio to a fifth of its volume instead of muting it, so a call or music stays faintly audible"
+      },
+      "pauseMediaWhileRecording": {
+        "label": "Pause Media While Recording",
+        "description": "Pause Music, Spotify, VLC or a playing browser while you dictate, and play them again afterwards if Handy paused them. macOS asks once per app for permission to control it"
+      },
+      "browserPause": {
+        "title": "Pause the Browser Too",
+        "description": "To pause a browser, Handy listens to its sound level (it never records it) to check that the pause worked. This needs the macOS System Audio Recording permission",
+        "allow": "Allow",
+        "granted": "Allowed",
+        "denied": "Turn on Handy in System Settings › Privacy & Security › Screen & System Audio Recording"
       }
     },
     "advanced": {
@@ -523,7 +539,8 @@
           "description": "Where the overlay appears on screen during recording and transcription.",
           "options": {
             "bottom": "Bottom",
-            "top": "Top"
+            "top": "Top",
+            "notch": "Notch"
           }
         }
       },
@@ -586,7 +603,7 @@
       },
       "customWords": {
         "title": "Custom Words",
-        "description": "Help supported models recognize names and specialized terms. Fuzzy correction is currently limited to words using A–Z and numbers.",
+        "description": "Names and special terms to spell right. Whisper, Parakeet and Qwen models use this list. Cohere and Canary models can't.",
         "placeholder": "Add a word",
         "add": "Add",
         "remove": "Remove {{word}}",
@@ -627,6 +644,14 @@
           "traditionalTw": "Traditional (Taiwan)",
           "traditionalHk": "Traditional (Hong Kong)"
         }
+      },
+      "spokenFormatting": {
+        "title": "Spoken Formatting",
+        "description": "Saying \"new line\", \"new paragraph\", \"open quote\" or \"close quote\" (in French: \"à la ligne\", \"nouveau paragraphe\", \"ouvrez les guillemets\") writes the line break or quotation mark."
+      },
+      "spokenSymbols": {
+        "title": "Spoken Symbols",
+        "description": "Saying a symbol's name writes the symbol: \"hashtag release\" becomes #release and \"my underscore variable\" becomes my_variable (in French: \"arobase\", \"tiret du bas\")."
       }
     },
     "postProcessing": {
@@ -689,7 +714,8 @@
         "createPrompt": "Create Prompt",
         "cancel": "Cancel",
         "selectToEdit": "Select a prompt above to view and edit its details.",
-        "createFirst": "Click 'Create New Prompt' above to create your first post-processing prompt."
+        "createFirst": "Click 'Create New Prompt' above to create your first post-processing prompt.",
+        "previewBeforePaste": "Review in a preview window before pasting"
       }
     },
     "history": {
@@ -892,6 +918,10 @@
         "description": "Help us continue building Handy",
         "button": "Donate"
       },
+      "basedOn": {
+        "title": "Built on {{upstream}}",
+        "description": "{{app}} is an independent version of {{upstream}}, the open-source speech-to-text app by CJ Pais (MIT licence). It isn't affiliated with or endorsed by the {{upstream}} project."
+      },
       "acknowledgments": {
         "title": "Acknowledgments",
         "ggml": {
@@ -984,7 +1014,17 @@
   "overlay": {
     "transcribing": "Transcribing...",
     "processing": "Processing...",
-    "loadingModel": "Loading model..."
+    "loadingModel": "Loading model...",
+    "problem": {
+      "microphoneDenied": "Microphone access is off.",
+      "noMicrophone": "No microphone found.",
+      "noSound": "No sound from the microphone.",
+      "recordingFailed": "Could not start recording.",
+      "transcriptionFailedKept": "Transcription failed. The recording is in History.",
+      "transcriptionFailedLost": "Transcription failed. The recording was not kept.",
+      "pasteFailedMenu": "Could not paste. Handy menu › Copy Last Transcript.",
+      "pasteFailedClipboard": "Could not paste. Press ⌘V to paste it."
+    }
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",
@@ -996,5 +1036,19 @@
     "learnMore": "How to fix",
     "recorderBlocked": "Can't record shortcuts right now — macOS Secure Input is blocking key events. Resolve the Secure Input warning first.",
     "dismiss": "Dismiss"
+  },
+  "preview": {
+    "title": "Review before inserting",
+    "finalLabel": "Final text",
+    "showRaw": "Show raw transcript",
+    "hideRaw": "Hide raw transcript",
+    "words": "{{count}} words",
+    "lines": "{{count}} lines",
+    "tokens": "~{{count}} tokens",
+    "paste": "Paste",
+    "copy": "Copy",
+    "copied": "Copied",
+    "cancel": "Cancel",
+    "hint": "Edit freely · ⌘↵ to paste · Esc to cancel"
   }
 }

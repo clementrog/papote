@@ -3,6 +3,8 @@ use crate::notices::Notice;
 use crate::settings;
 use crate::settings::{OverlayPosition, OverlayStyle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
@@ -55,6 +57,24 @@ const OVERLAY_HEIGHT: f64 = 50.0;
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 
+// Notch placement (macOS). One transparent, click-through window sits at the
+// very top of the screen, centered. It is large enough for the widest notch
+// form (live text, a problem sentence) plus the opening overshoot, so it never
+// resizes while a session runs: the card is drawn in CSS, flush with the top
+// edge. Keep in sync with the `--nx-*` vars in NotchOverlay.css.
+#[cfg(target_os = "macos")]
+const NOTCH_WINDOW_WIDTH: f64 = 480.0;
+#[cfg(target_os = "macos")]
+const NOTCH_WINDOW_HEIGHT: f64 = 160.0;
+
+// Used when the menu bar's height cannot be read (auto-hidden menu bar, a
+// full-screen space): the height macOS 26 draws it at on a plain display.
+const NOTCH_FALLBACK_TOP_HEIGHT: f64 = 30.0;
+
+/// How long the notch holds a problem sentence before it closes.
+#[cfg(target_os = "macos")]
+const NOTCH_PROBLEM_HOLD: std::time::Duration = std::time::Duration::from_secs(4);
+
 const NOTICE_STATE: &str = "notice";
 const LIVE_NOTICE_STATE: &str = "live_notice";
 
@@ -104,7 +124,10 @@ const OVERLAY_BOTTOM_OFFSET: f64 = 40.0;
 #[cfg(target_os = "linux")]
 fn configure_layer_shell_position(gtk_window: &gtk::ApplicationWindow, position: OverlayPosition) {
     let (edge, opposite_edge, margin) = match position {
-        OverlayPosition::Top => (Edge::Top, Edge::Bottom, OVERLAY_TOP_OFFSET),
+        // The notch placement is macOS-only; elsewhere it behaves like Top.
+        OverlayPosition::Top | OverlayPosition::Notch => {
+            (Edge::Top, Edge::Bottom, OVERLAY_TOP_OFFSET)
+        }
         OverlayPosition::Bottom => (Edge::Bottom, Edge::Top, OVERLAY_BOTTOM_OFFSET),
     };
 
@@ -280,6 +303,11 @@ fn calculate_overlay_position(
 
     let x = monitor_x + (monitor_width - width) / 2.0;
     let y = match settings.overlay_position {
+        // The notch card is flush with the top edge, over the menu bar.
+        #[cfg(target_os = "macos")]
+        OverlayPosition::Notch => monitor_y,
+        #[cfg(not(target_os = "macos"))]
+        OverlayPosition::Notch => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom => {
             // work_area.position shares monitor.position's global coordinate
@@ -297,6 +325,141 @@ fn calculate_overlay_position(
     };
 
     Some((x, y))
+}
+
+/// What the notch card needs to know about the screen it is drawn on. Sent to
+/// the overlay as `notch-geometry` each time the overlay is shown.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotchGeometry {
+    /// Width of the camera housing in points; 0 on a screen without one.
+    pub notch_width: f64,
+    /// Height of the card's top row: the housing's height, or the menu bar's
+    /// on a screen without one.
+    pub top_height: f64,
+}
+
+/// Pure part of the geometry lookup, split out so it can be tested without a
+/// screen. `safe_top` is the housing's height (0 without one); the auxiliary
+/// widths are the usable strips of menu bar left and right of it.
+fn notch_geometry_from(
+    screen_width: f64,
+    safe_top: f64,
+    aux_left_width: f64,
+    aux_right_width: f64,
+    menu_bar_height: f64,
+) -> NotchGeometry {
+    let housing = screen_width - aux_left_width - aux_right_width;
+    if safe_top > 0.0 && aux_left_width > 0.0 && aux_right_width > 0.0 && housing > 0.0 {
+        return NotchGeometry {
+            notch_width: housing,
+            top_height: safe_top,
+        };
+    }
+    NotchGeometry {
+        notch_width: 0.0,
+        top_height: if menu_bar_height >= 1.0 {
+            menu_bar_height
+        } else {
+            NOTCH_FALLBACK_TOP_HEIGHT
+        },
+    }
+}
+
+/// Reads the notch geometry of the screen `monitor` describes. Must run on the
+/// main thread (NSScreen); off it, or if the screen can't be matched, the card
+/// falls back to a plain tab.
+#[cfg(target_os = "macos")]
+fn notch_geometry(monitor: &tauri::Monitor) -> NotchGeometry {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+
+    let fallback = notch_geometry_from(0.0, 0.0, 0.0, 0.0, 0.0);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return fallback;
+    };
+
+    let scale = monitor.scale_factor();
+    let target_x = monitor.position().x as f64 / scale;
+    let target_y = monitor.position().y as f64 / scale;
+
+    let screens = NSScreen::screens(mtm);
+    if screens.count() == 0 {
+        return fallback;
+    }
+    // AppKit measures from the bottom-left of the primary screen (first in the
+    // list), Tauri from its top-left. Flip y to compare the two.
+    let primary_height = screens.objectAtIndex(0).frame().size.height;
+    for index in 0..screens.count() {
+        let screen = screens.objectAtIndex(index);
+        let frame = screen.frame();
+        let top = primary_height - (frame.origin.y + frame.size.height);
+        if (frame.origin.x - target_x).abs() > 1.0 || (top - target_y).abs() > 1.0 {
+            continue;
+        }
+        let visible = screen.visibleFrame();
+        let menu_bar_height =
+            (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height);
+        return notch_geometry_from(
+            frame.size.width,
+            screen.safeAreaInsets().top,
+            screen.auxiliaryTopLeftArea().size.width,
+            screen.auxiliaryTopRightArea().size.width,
+            menu_bar_height,
+        );
+    }
+    fallback
+}
+
+/// Screen the current notch session started on (top-left origin and size, in
+/// physical pixels). The notch stays on it until the session ends, wherever the
+/// pointer goes.
+#[cfg(target_os = "macos")]
+static NOTCH_SESSION_MONITOR: Mutex<Option<(i32, i32, u32, u32)>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn monitor_key(monitor: &tauri::Monitor) -> (i32, i32, u32, u32) {
+    (
+        monitor.position().x,
+        monitor.position().y,
+        monitor.size().width,
+        monitor.size().height,
+    )
+}
+
+/// Picks the screen for the notch. A session starts on the screen that holds
+/// the pointer; every later state reuses that screen. If it was unplugged in
+/// the meantime, the notch moves to the main screen.
+#[cfg(target_os = "macos")]
+fn notch_monitor(app_handle: &AppHandle, state: &str) -> Option<tauri::Monitor> {
+    let mut pinned = NOTCH_SESSION_MONITOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let starts_session = matches!(state, "recording" | "streaming");
+    if !starts_session {
+        if let Some(key) = *pinned {
+            let still_there = app_handle
+                .available_monitors()
+                .ok()
+                .and_then(|monitors| monitors.into_iter().find(|m| monitor_key(m) == key));
+            if still_there.is_some() {
+                return still_there;
+            }
+            let main = app_handle.primary_monitor().ok().flatten();
+            *pinned = main.as_ref().map(monitor_key);
+            return main;
+        }
+    }
+
+    let monitor = get_monitor_with_cursor(app_handle);
+    *pinned = monitor.as_ref().map(monitor_key);
+    monitor
+}
+
+/// True when the overlay is drawn as the notch card (macOS only).
+fn uses_notch(position: OverlayPosition) -> bool {
+    cfg!(target_os = "macos") && position == OverlayPosition::Notch
 }
 
 /// Current overlay window size in logical units (points), for repositioning
@@ -343,7 +506,7 @@ fn windows_overlay_bounds(
     let x = (monitor_position.x as f64 + (monitor_size.width as f64 - width as f64) / 2.0).round()
         as i32;
     let y = match overlay_position {
-        OverlayPosition::Top => {
+        OverlayPosition::Top | OverlayPosition::Notch => {
             (monitor_position.y as f64 + OVERLAY_TOP_OFFSET * scale).round() as i32
         }
         OverlayPosition::Bottom => (monitor_position.y as f64 + monitor_size.height as f64
@@ -572,6 +735,38 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
         #[cfg(not(target_os = "linux"))]
         let shown_with_layer_shell = false;
 
+        // Notch placement: fixed window flush with the top of the session's
+        // screen, click-through so it can never take a click meant for the
+        // menu bar. The other placements keep their cancel button clickable.
+        #[cfg(target_os = "macos")]
+        let notch_placement = {
+            let notch = uses_notch(settings::get_settings(app_handle).overlay_position);
+            let _ = overlay_window.set_ignore_cursor_events(notch);
+            if notch {
+                notch_monitor(app_handle, state).map(|monitor| {
+                    let scale = monitor.scale_factor();
+                    let monitor_x = monitor.position().x as f64 / scale;
+                    let monitor_y = monitor.position().y as f64 / scale;
+                    let monitor_width = monitor.size().width as f64 / scale;
+                    let _ = overlay_window.emit("notch-geometry", notch_geometry(&monitor));
+                    (
+                        monitor_x + (monitor_width - NOTCH_WINDOW_WIDTH) / 2.0,
+                        monitor_y,
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let (width, height) = if notch_placement.is_some() {
+            (NOTCH_WINDOW_WIDTH, NOTCH_WINDOW_HEIGHT)
+        } else {
+            (width, height)
+        };
+        #[cfg(target_os = "linux")]
+        let notch_placement: Option<(f64, f64)> = None;
+
         if !shown_with_layer_shell {
             let size_started = std::time::Instant::now();
             #[cfg(not(target_os = "windows"))]
@@ -583,15 +778,16 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
 
             let pos_started = std::time::Instant::now();
             #[cfg(not(target_os = "windows"))]
-            let set_pos_elapsed =
-                if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
-                    let set_pos_started = std::time::Instant::now();
-                    let _ = overlay_window
-                        .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-                    set_pos_started.elapsed()
-                } else {
-                    std::time::Duration::ZERO
-                };
+            let set_pos_elapsed = if let Some((x, y)) =
+                notch_placement.or_else(|| calculate_overlay_position(app_handle, width, height))
+            {
+                let set_pos_started = std::time::Instant::now();
+                let _ = overlay_window
+                    .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+                set_pos_started.elapsed()
+            } else {
+                std::time::Duration::ZERO
+            };
             #[cfg(target_os = "windows")]
             let set_pos_elapsed = {
                 let set_pos_started = std::time::Instant::now();
@@ -630,13 +826,17 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
         }
 
         let _ = overlay_window.emit("show-overlay", state);
+        crate::dictation_timing::mark("overlay_shown");
     }
 }
 
 /// Notify the visible recording overlay that the input stream has delivered its
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
-pub fn emit_recording_ready(app_handle: &AppHandle) {
+///
+/// `live` is false when the stream has only produced exact zeros so far. The
+/// event is sent again with `true` if real input arrives later.
+pub fn emit_recording_ready(app_handle: &AppHandle, live: bool) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -646,7 +846,7 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
     // and then get reset back to the arming state by the frontend.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
-        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+        let _ = handle.emit_to("recording_overlay", "recording-ready", live);
     });
 }
 
@@ -803,6 +1003,73 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
+/// A failure the notch reports as one plain sentence. The sentence only names
+/// a way back that the caller has confirmed (see `paste_failure_problem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayProblem {
+    MicrophoneDenied,
+    NoMicrophone,
+    RecordingFailed,
+    /// The recording ended and the input never delivered anything but zeros.
+    NoSound,
+    /// Transcription failed and the recording is in History, where it can be retried.
+    TranscriptionFailedKept,
+    /// Transcription failed and the recording was not saved.
+    TranscriptionFailedLost,
+    /// Paste failed; the text is reachable through "Copy Last Transcript".
+    PasteFailedMenu,
+    /// Paste failed; the text was read back from the clipboard.
+    PasteFailedClipboard,
+}
+
+impl OverlayProblem {
+    /// Key the overlay maps to its translated sentence.
+    fn key(self) -> &'static str {
+        match self {
+            OverlayProblem::MicrophoneDenied => "microphoneDenied",
+            OverlayProblem::NoMicrophone => "noMicrophone",
+            OverlayProblem::RecordingFailed => "recordingFailed",
+            OverlayProblem::NoSound => "noSound",
+            OverlayProblem::TranscriptionFailedKept => "transcriptionFailedKept",
+            OverlayProblem::TranscriptionFailedLost => "transcriptionFailedLost",
+            OverlayProblem::PasteFailedMenu => "pasteFailedMenu",
+            OverlayProblem::PasteFailedClipboard => "pasteFailedClipboard",
+        }
+    }
+}
+
+/// Ends a session that failed. With the notch placement the card stays for a
+/// few seconds with one sentence, then closes; every other placement hides at
+/// once, as before (the settings window still shows its toast).
+pub fn finish_overlay_with_problem(app_handle: &AppHandle, problem: OverlayProblem) {
+    #[cfg(target_os = "macos")]
+    {
+        let settings = settings::get_settings(app_handle);
+        if uses_notch(settings.overlay_position) && settings.overlay_style != OverlayStyle::None {
+            let handle = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                show_overlay_state_on_main(&handle, "problem");
+                let _ = handle.emit_to("recording_overlay", "overlay-problem", problem.key());
+                // Same guard as the delayed hide: a session that starts during
+                // the hold keeps its overlay.
+                let shown_at = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+                let hide_handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(NOTCH_PROBLEM_HOLD);
+                    if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == shown_at {
+                        hide_recording_overlay(&hide_handle);
+                    }
+                });
+            });
+            return;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = problem.key();
+
+    hide_recording_overlay(app_handle);
+}
+
 // Cached "overlay is enabled" flag, kept in sync with overlay_style. Avoids
 // reading the Tauri store on every audio callback (~24 Hz during recording).
 // Defaults to false so the audio path doesn't emit until lib.rs::setup
@@ -863,6 +1130,39 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notch_geometry_reads_the_housing_between_the_two_menu_bar_strips() {
+        // MacBook Pro 14-inch at its default scaling.
+        let geometry = notch_geometry_from(1512.0, 32.0, 663.5, 663.5, 32.0);
+        assert_eq!(
+            geometry,
+            NotchGeometry {
+                notch_width: 185.0,
+                top_height: 32.0
+            }
+        );
+    }
+
+    #[test]
+    fn notch_geometry_without_a_housing_is_a_tab_as_tall_as_the_menu_bar() {
+        let geometry = notch_geometry_from(1920.0, 0.0, 0.0, 0.0, 30.0);
+        assert_eq!(
+            geometry,
+            NotchGeometry {
+                notch_width: 0.0,
+                top_height: 30.0
+            }
+        );
+    }
+
+    #[test]
+    fn notch_geometry_falls_back_when_the_menu_bar_is_hidden() {
+        // Full-screen space or auto-hidden menu bar: frame and visible frame match.
+        let geometry = notch_geometry_from(1920.0, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(geometry.notch_width, 0.0);
+        assert_eq!(geometry.top_height, NOTCH_FALLBACK_TOP_HEIGHT);
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {

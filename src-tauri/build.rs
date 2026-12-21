@@ -2,7 +2,11 @@ fn main() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     build_apple_intelligence_bridge();
 
-    generate_tray_translations();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    build_live_stt_bridge();
+
+    let product_name = export_app_identity();
+    generate_tray_translations(&product_name);
 
     // Linux ships transcribe-cpp as a shared libtranscribe + loadable ggml
     // backend modules (the `dynamic-backends` posture in Cargo.toml). Bake an
@@ -37,6 +41,35 @@ fn main() {
     stage_vc_runtime_dlls();
 
     tauri_build::build()
+}
+
+/// Give the code the app's name, identifier and whether it has an update
+/// channel, from `tauri.conf.json` (plus any `--config` the build was given,
+/// which the Tauri CLI passes in `TAURI_CONFIG`), so they are set in one place.
+fn export_app_identity() -> String {
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    let base = std::fs::read_to_string("tauri.conf.json").expect("read tauri.conf.json");
+    let base: serde_json::Value = serde_json::from_str(&base).expect("tauri.conf.json is JSON");
+    let given: serde_json::Value = std::env::var("TAURI_CONFIG")
+        .ok()
+        .map(|json| serde_json::from_str(&json).expect("TAURI_CONFIG is JSON"))
+        .unwrap_or_default();
+    let text = |key: &str| {
+        given[key]
+            .as_str()
+            .or_else(|| base[key].as_str())
+            .unwrap_or_else(|| panic!("{key} missing from tauri.conf.json"))
+            .to_string()
+    };
+    let name = text("productName");
+    println!("cargo:rustc-env=APP_NAME={name}");
+    println!("cargo:rustc-env=APP_IDENTIFIER={}", text("identifier"));
+    let endpoints = base["plugins"]["updater"]["endpoints"].as_array();
+    if endpoints.is_some_and(|list| !list.is_empty()) {
+        println!("cargo:rustc-env=APP_HAS_UPDATE_CHANNEL=1");
+    }
+    name
 }
 
 /// Link clang's compiler runtime, which provides `__isPlatformVersionAtLeast`.
@@ -268,7 +301,7 @@ fn split_versioned_so(name: &str) -> Option<(&str, usize)> {
 /// Source of truth: src/i18n/locales/*/translation.json
 /// The English "tray" section defines the struct fields, plus every
 /// `errors.*Title` for notice titles.
-fn generate_tray_translations() {
+fn generate_tray_translations(product_name: &str) {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -292,7 +325,10 @@ fn generate_tray_translations() {
 
         println!("cargo:rerun-if-changed={}", json_path.display());
 
-        let content = fs::read_to_string(&json_path).unwrap();
+        // The locale files keep upstream's name, so its translations merge cleanly.
+        let content = fs::read_to_string(&json_path)
+            .unwrap()
+            .replace("Handy", product_name);
         let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
 
         if let Some(mut tray) = parsed.get("tray").cloned() {
@@ -573,4 +609,156 @@ fn is_command_line_tools_only() -> bool {
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .map(|path| path.trim().ends_with("CommandLineTools"))
         .unwrap_or(false)
+}
+
+/// Compile the live draft-subtitle Swift bridge (SpeechTranscriber) into a
+/// static library and link it.
+///
+/// The real implementation needs the macOS 26 SpeechAnalyzer API. When the
+/// build SDK is older than 26 — or HANDY_NO_LIVE_STT is set — a no-op stub is
+/// compiled instead so the Rust side still links and simply reports the feature
+/// as unavailable at runtime.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn build_live_stt_bridge() {
+    use std::env;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const REAL_SWIFT_FILE: &str = "swift/live_stt.swift";
+    const STUB_SWIFT_FILE: &str = "swift/live_stt_stub.swift";
+    const BRIDGE_HEADER: &str = "swift/live_stt_bridge.h";
+
+    println!("cargo:rerun-if-changed={REAL_SWIFT_FILE}");
+    println!("cargo:rerun-if-changed={STUB_SWIFT_FILE}");
+    println!("cargo:rerun-if-changed={BRIDGE_HEADER}");
+    println!("cargo:rerun-if-env-changed=HANDY_NO_LIVE_STT");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let object_path = out_dir.join("live_stt.o");
+    let static_lib_path = out_dir.join("liblive_stt.a");
+
+    let sdk_path = env::var("SDKROOT").unwrap_or_else(|_| {
+        String::from_utf8(
+            Command::new("xcrun")
+                .args(["--sdk", "macosx", "--show-sdk-path"])
+                .output()
+                .expect("Failed to locate macOS SDK")
+                .stdout,
+        )
+        .expect("SDK path is not valid UTF-8")
+        .trim()
+        .to_string()
+    });
+
+    // Determine the SDK major version so we only compile the real (macOS 26)
+    // implementation against an SDK that actually provides SpeechAnalyzer.
+    let sdk_major = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|v| v.trim().split('.').next().map(|s| s.to_string()))
+        .and_then(|major| major.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let force_stub = env::var("HANDY_NO_LIVE_STT").is_ok();
+    let use_real = sdk_major >= 26 && !force_stub;
+
+    let source_file = if use_real {
+        println!("cargo:warning=Building with live draft subtitles (SpeechTranscriber) support.");
+        REAL_SWIFT_FILE
+    } else if force_stub {
+        println!("cargo:warning=HANDY_NO_LIVE_STT set; building live subtitle stubs.");
+        STUB_SWIFT_FILE
+    } else {
+        println!(
+            "cargo:warning=macOS SDK {sdk_major} lacks SpeechAnalyzer; building live subtitle stubs."
+        );
+        STUB_SWIFT_FILE
+    };
+
+    if !Path::new(source_file).exists() {
+        panic!("Source file {} is missing!", source_file);
+    }
+
+    let swiftc_path = env::var("SWIFTC").unwrap_or_else(|_| {
+        String::from_utf8(
+            Command::new("xcrun")
+                .args(["--find", "swiftc"])
+                .output()
+                .expect("Failed to locate swiftc")
+                .stdout,
+        )
+        .expect("swiftc path is not valid UTF-8")
+        .trim()
+        .to_string()
+    });
+
+    let toolchain_swift_lib = Path::new(&swiftc_path)
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|root| root.join("lib/swift/macosx"))
+        .expect("Unable to determine Swift toolchain lib directory");
+    let sdk_swift_lib = Path::new(&sdk_path).join("usr/lib/swift");
+
+    // macOS 11.0 deployment target; @available(macOS 26.0, *) handles the
+    // runtime gate inside the Swift source.
+    let status = Command::new(&swiftc_path)
+        .args([
+            "-parse-as-library",
+            "-target",
+            "arm64-apple-macosx11.0",
+            "-sdk",
+            &sdk_path,
+            "-O",
+            "-import-objc-header",
+            BRIDGE_HEADER,
+            "-c",
+            source_file,
+            "-o",
+            object_path
+                .to_str()
+                .expect("Failed to convert object path to string"),
+        ])
+        .status()
+        .expect("Failed to invoke swiftc for live STT bridge");
+
+    if !status.success() {
+        panic!("swiftc failed to compile {source_file}");
+    }
+
+    let status = Command::new("libtool")
+        .args([
+            "-static",
+            "-o",
+            static_lib_path
+                .to_str()
+                .expect("Failed to convert static lib path to string"),
+            object_path
+                .to_str()
+                .expect("Failed to convert object path to string"),
+        ])
+        .status()
+        .expect("Failed to create static library for live STT bridge");
+
+    if !status.success() {
+        panic!("libtool failed for live STT bridge");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=live_stt");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        toolchain_swift_lib.display()
+    );
+    println!("cargo:rustc-link-search=native={}", sdk_swift_lib.display());
+    println!("cargo:rustc-link-lib=framework=Foundation");
+
+    if use_real {
+        // Only the real implementation references these frameworks.
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=Speech");
+    }
+
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

@@ -312,9 +312,9 @@ async addPostProcessPrompt(name: string, prompt: string) : Promise<Result<LLMPro
     else return { status: "error", error: e  as any };
 }
 },
-async updatePostProcessPrompt(id: string, name: string, prompt: string) : Promise<Result<null, string>> {
+async updatePostProcessPrompt(id: string, name: string, prompt: string, previewBeforePaste: boolean) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("update_post_process_prompt", { id, name, prompt }) };
+    return { status: "ok", data: await TAURI_INVOKE("update_post_process_prompt", { id, name, prompt, previewBeforePaste }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -375,6 +375,37 @@ async changeMuteWhileRecordingSetting(enabled: boolean) : Promise<Result<null, s
     else return { status: "error", error: e  as any };
 }
 },
+async changeLowerVolumeInsteadOfMuteSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_lower_volume_instead_of_mute_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changePauseMediaWhileRecordingSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_pause_media_while_recording_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether the browser can be paused while recording: "granted", "denied",
+ * "not_determined", "unknown" or "unsupported". Pausing a browser needs the
+ * macOS System Audio Recording consent, to hear that the pause worked.
+ */
+async getBrowserPausePermission() : Promise<string> {
+    return await TAURI_INVOKE("get_browser_pause_permission");
+},
+/**
+ * Shows the macOS System Audio Recording prompt, from a click in settings
+ * (never during a dictation). Returns whether the prompt was shown.
+ */
+async requestBrowserPausePermission() : Promise<boolean> {
+    return await TAURI_INVOKE("request_browser_pause_permission");
+},
 async changeAppendTrailingSpaceSetting(enabled: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_append_trailing_space_setting", { enabled }) };
@@ -426,6 +457,22 @@ async changeFillerWordRemovalEnabledSetting(enabled: boolean) : Promise<Result<n
 async changeChineseScriptSetting(script: ChineseScript) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_chinese_script_setting", { script }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeSpokenFormattingEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_spoken_formatting_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeSpokenSymbolsEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_spoken_symbols_enabled_setting", { enabled }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -575,6 +622,53 @@ async isNoTrayFlagSet() : Promise<boolean> {
 },
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
+},
+/**
+ * Insert the (possibly edited) text into the previously active app.
+ * 
+ * The preview is a focusable window, so resolving hides it first to return
+ * focus to the prior app, then we paste after a short delay. Paste is timing-
+ * and OS-dependent, so every failure path — the paste itself, or failing to
+ * even schedule it on the main thread — preserves the text via
+ * [`preserve_text`], mirroring the auto-paste path's error signalling.
+ */
+async previewPaste(token: number, text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_paste", { token, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Copy the (possibly edited) text to the clipboard and close the preview.
+ * The most reliable action: the user pastes it wherever they want.
+ * 
+ * If the clipboard write fails the preview is reopened rather than closed —
+ * it is holding the only copy of the text, so closing it would destroy the
+ * result of the whole dictation.
+ */
+async previewCopy(token: number, text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_copy", { token, text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Close the preview without inserting anything.
+ */
+async previewCancel(token: number) : Promise<void> {
+    await TAURI_INVOKE("preview_cancel", { token });
+},
+/**
+ * Webview-ready handshake: the preview page calls this on mount to pick up a
+ * payload whose `show-preview` event may have fired before its listener
+ * existed (cold start, or a recreated window).
+ */
+async previewPending() : Promise<PreviewPayload | null> {
+    return await TAURI_INVOKE("preview_pending");
 },
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
@@ -1132,7 +1226,33 @@ selected_channel?: number | null; clamshell_microphone?: string | null; selected
  * Every language the person dictates in (codes, e.g. ["en", "zh"]),
  * picked during onboarding. Empty until then.
  */
-spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
+spoken_languages?: string[]; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; vocabulary_exclusions?: string[]; 
+/**
+ * Personal misheard-word fixes, on top of `custom_words`. No screen for
+ * it: it is set in the settings file.
+ */
+vocabulary_corrections?: Correction[]; 
+/**
+ * A vocabulary file another program on this computer keeps up to date.
+ * Set in the settings file, read at launch. None: nothing is read.
+ */
+shared_vocabulary_path?: string | null; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_api_keys?: SecretMap; 
+/**
+ * Where to read the Anthropic key when `post_process_api_keys` holds
+ * none. Set in the settings file.
+ */
+anthropic_key_file?: KeyFile | null; post_process_models?: Partial<{ [key in string]: string }>; post_process_prompts?: LLMPrompt[]; post_process_selected_prompt_id?: string | null; mute_while_recording?: boolean; 
+/**
+ * With `mute_while_recording` on: lower the output to a fifth of its
+ * volume (each channel, with a ramp) instead of muting it. macOS only;
+ * other platforms and outputs without a settable volume still mute.
+ */
+lower_volume_instead_of_mute?: boolean; 
+/**
+ * Pause Music, Spotify, VLC and a playing browser while recording, and
+ * play them again afterwards only if Handy paused them. macOS only.
+ */
+pause_media_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; theme?: Theme; experimental_enabled?: boolean; lazy_stream_close?: boolean; 
 /**
  * Experimental, macOS only: move a Bluetooth headset (AirPods) to this
  * Mac while recording, so its microphone does not return silence while
@@ -1144,7 +1264,17 @@ airpods_mode?: boolean; keyboard_implementation?: KeyboardImplementation; show_t
  * after the target app actually reads the transcript, instead of after a
  * fixed delay. See `paste_tx`. macOS and Windows only.
  */
-reliable_paste?: boolean; typing_tool?: TypingTool; external_script_path?: string | null; filler_word_removal_enabled?: boolean; custom_filler_words?: string[] | null; 
+reliable_paste?: boolean; typing_tool?: TypingTool; external_script_path?: string | null; filler_word_removal_enabled?: boolean; 
+/**
+ * Spoken commands ("new line", "à la ligne", "open quote") become line
+ * breaks and quotation marks.
+ */
+spoken_formatting_enabled?: boolean; 
+/**
+ * Spoken symbol names ("hashtag", "underscore", "arobase") become the
+ * characters.
+ */
+spoken_symbols_enabled?: boolean; custom_filler_words?: string[] | null; 
 /**
  * Fresh installs default from the OS locale; existing stores are migrated
  * in `apply_settings_migrations`.
@@ -1212,6 +1342,11 @@ export type ChineseScript =
  */
 "traditional_hk"
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
+/**
+ * "When this model writes `heard`, it meant `replacement`." Only applied when
+ * the replacement is one of the person's own words.
+ */
+export type Correction = { heard: string; replacement: string; languages: string[]; model_family: string; scope: string; status: string }
 export type CustomSounds = { start: boolean; stop: boolean }
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; 
@@ -1237,18 +1372,46 @@ export type ImplementationChangeResult = { success: boolean;
  * List of binding IDs that were reset to defaults due to incompatibility
  */
 reset_bindings: string[] }
+/**
+ * An API key kept outside the settings: one `name=value` line of a file.
+ */
+export type KeyFile = { path: string; name: string }
 export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_pid: number | null; culprit_name: string | null; 
 /**
  * Counts only — key identity is deliberately never captured.
  */
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
-export type KeyboardImplementation = "tauri" | "handy_keys" | 
+export type KeyboardImplementation = 
+/**
+ * The safe default on every platform. Uses the OS hotkey registration API
+ * (e.g. Carbon RegisterEventHotKey on macOS) and does NOT route the whole
+ * input stream through this process.
+ */
+"tauri" | 
+/**
+ * Installs an active session-wide CGEventTap that can swallow events —
+ * powerful, but if this process stalls while the tap is live, ALL
+ * keyboard/click input freezes system-wide. Advanced, explicit opt-in.
+ */
+"handy_keys" | 
 /**
  * No built-in global shortcuts; trigger Handy via CLI flags or signals
  * (e.g. from a Wayland compositor keybinding).
  */
 "none"
-export type LLMPrompt = { id: string; name: string; prompt: string }
+export type LLMPrompt = { id: string; name: string; prompt: string; 
+/**
+ * Open the editable preview window instead of auto-pasting the result.
+ */
+preview_before_paste?: boolean; 
+/**
+ * Words and phrases this prompt is there to fix. When set, a dictation
+ * that contains none of them, and no word said twice in a row, is used as
+ * transcribed without asking the model, and an answer much longer than
+ * the dictation is dropped: a prompt that only fixes words never adds
+ * any. Empty: the prompt always runs, and may write at any length.
+ */
+rewrite_triggers?: string[] }
 /**
  * When Handy's spoken-language detector picks the language for Auto.
  */
@@ -1368,7 +1531,12 @@ notices: Notice[];
  * `None` when a notice was cleared.
  */
 raised: Notice | null }
-export type OverlayPosition = "top" | "bottom"
+export type OverlayPosition = "top" | "bottom" | 
+/**
+ * macOS: the overlay grows out of the notch, or comes down from the top
+ * edge on a screen without one. Other platforms place it like `Top`.
+ */
+"notch"
 /**
  * Which recording overlay to display. `Minimal` and `Live` share one base
  * (the pill); `Live` grows into the panel that shows live transcription text.
@@ -1393,6 +1561,11 @@ export type PostProcessApiFormat =
  */
 "anthropic"
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean; api_format?: PostProcessApiFormat }
+/**
+ * What the preview webview shows. `token` identifies this particular preview
+ * and must be echoed back by the resolving command.
+ */
+export type PreviewPayload = { token: number; finalText: string; rawTranscript: string; modeLabel: string }
 /**
  * Recording phase events for windows that follow along (onboarding's Try it).
  */

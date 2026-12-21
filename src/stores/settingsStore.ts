@@ -168,6 +168,10 @@ const settingUpdaters: {
     commands.setPostProcessSelectedPrompt(value as string),
   mute_while_recording: (value) =>
     commands.changeMuteWhileRecordingSetting(value as boolean),
+  lower_volume_instead_of_mute: (value) =>
+    commands.changeLowerVolumeInsteadOfMuteSetting(value as boolean),
+  pause_media_while_recording: (value) =>
+    commands.changePauseMediaWhileRecordingSetting(value as boolean),
   append_trailing_space: (value) =>
     commands.changeAppendTrailingSpaceSetting(value as boolean),
   log_level: (value) => commands.setLogLevel(value as any),
@@ -201,6 +205,10 @@ const settingUpdaters: {
   },
   filler_word_removal_enabled: (value) =>
     commands.changeFillerWordRemovalEnabledSetting(value as boolean),
+  spoken_formatting_enabled: (value) =>
+    commands.changeSpokenFormattingEnabledSetting(value as boolean),
+  spoken_symbols_enabled: (value) =>
+    commands.changeSpokenSymbolsEnabledSetting(value as boolean),
   chinese_script: (value) =>
     commands.changeChineseScriptSetting(value as ChineseScript),
   show_tray_icon: (value) =>

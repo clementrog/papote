@@ -17,7 +17,8 @@ use crate::TranscriptionCoordinator;
 ///
 /// This function contains the shared logic for:
 /// - Looking up the action in ACTION_MAP
-/// - Handling the cancel binding (only fires when recording)
+/// - Handling the cancel binding (only fires while recording, or while a
+///   stopped dictation is still being transcribed or rewritten)
 /// - Routing transcribe bindings to the coordinator, which applies the
 ///   configured activation mode (toggle / push-to-talk / hold-or-toggle)
 ///
@@ -58,10 +59,16 @@ pub fn handle_shortcut_event(
         return;
     };
 
-    // Cancel binding: only fires when recording and key is pressed
+    // Cancel binding: fires on press while recording, and after the stop
+    // until the result is delivered, so Escape still drops a dictation that is
+    // being transcribed or rewritten (nothing is pasted or saved).
     if binding_id == "cancel" {
         let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-        if audio_manager.is_recording() && is_pressed {
+        if cancel_fires(
+            is_pressed,
+            audio_manager.is_recording(),
+            crate::actions::pipeline_cancellable(),
+        ) {
             action.start(app, binding_id, hotkey_string);
         }
         return;
@@ -72,5 +79,33 @@ pub fn handle_shortcut_event(
         action.start(app, binding_id, hotkey_string);
     } else {
         action.stop(app, binding_id, hotkey_string);
+    }
+}
+
+/// Whether a cancel key event cancels: on press, while recording or while a
+/// stopped dictation is still being transcribed or rewritten.
+fn cancel_fires(is_pressed: bool, recording: bool, pipeline_cancellable: bool) -> bool {
+    is_pressed && (recording || pipeline_cancellable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cancel_fires;
+
+    #[test]
+    fn cancel_fires_while_recording_and_while_transcribing() {
+        assert!(cancel_fires(true, true, false), "while recording");
+        assert!(
+            cancel_fires(true, false, true),
+            "after the key is released, while the dictation is transcribed"
+        );
+        assert!(
+            !cancel_fires(true, false, false),
+            "idle: Escape is left alone"
+        );
+        assert!(
+            !cancel_fires(false, true, true),
+            "a key release never cancels"
+        );
     }
 }

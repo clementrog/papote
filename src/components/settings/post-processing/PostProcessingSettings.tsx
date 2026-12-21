@@ -188,6 +188,7 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
   const [isCreating, setIsCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [draftText, setDraftText] = useState("");
+  const [draftPreview, setDraftPreview] = useState(false);
 
   const prompts = getSetting("post_process_prompts") || [];
   const selectedPromptId = getSetting("post_process_selected_prompt_id") || "";
@@ -200,15 +201,18 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
     if (selectedPrompt) {
       setDraftName(selectedPrompt.name);
       setDraftText(selectedPrompt.prompt);
+      setDraftPreview(!!selectedPrompt.preview_before_paste);
     } else {
       setDraftName("");
       setDraftText("");
+      setDraftPreview(false);
     }
   }, [
     isCreating,
     selectedPromptId,
     selectedPrompt?.name,
     selectedPrompt?.prompt,
+    selectedPrompt?.preview_before_paste,
   ]);
 
   const handlePromptSelect = (promptId: string | null) => {
@@ -243,6 +247,7 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
         selectedPromptId,
         draftName.trim(),
         draftText.trim(),
+        draftPreview,
       );
       await refreshSettings();
     } catch (error) {
@@ -267,9 +272,11 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
     if (selectedPrompt) {
       setDraftName(selectedPrompt.name);
       setDraftText(selectedPrompt.prompt);
+      setDraftPreview(!!selectedPrompt.preview_before_paste);
     } else {
       setDraftName("");
       setDraftText("");
+      setDraftPreview(false);
     }
   };
 
@@ -277,13 +284,15 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
     setIsCreating(true);
     setDraftName("");
     setDraftText("");
+    setDraftPreview(false);
   };
 
   const hasPrompts = prompts.length > 0;
   const isDirty =
     !!selectedPrompt &&
     (draftName.trim() !== selectedPrompt.name ||
-      draftText.trim() !== selectedPrompt.prompt.trim());
+      draftText.trim() !== selectedPrompt.prompt.trim() ||
+      draftPreview !== !!selectedPrompt.preview_before_paste);
 
   return (
     <SettingContainer
@@ -360,6 +369,16 @@ const PostProcessingSettingsPromptsComponent: React.FC = () => {
                 />
               </p>
             </div>
+
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input
+                type="checkbox"
+                className="accent-logo-primary"
+                checked={draftPreview}
+                onChange={(e) => setDraftPreview(e.target.checked)}
+              />
+              {t("settings.postProcessing.prompts.previewBeforePaste")}
+            </label>
 
             <div className="flex gap-2 pt-2">
               <Button

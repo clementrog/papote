@@ -166,7 +166,7 @@ impl HistoryManager {
             Err(rusqlite_migration::Error::MigrationDefinition(
                 MigrationDefinitionError::DatabaseTooFarAhead,
             )) => {
-                warn!("history.db is from a newer version of Handy; opening it without migrating")
+                warn!("history.db is from a newer version of the app; opening it without migrating")
             }
             other => other?,
         }

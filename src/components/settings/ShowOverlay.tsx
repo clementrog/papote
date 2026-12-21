@@ -1,5 +1,6 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { type } from "@tauri-apps/plugin-os";
 import { Dropdown } from "../ui/Dropdown";
 import { SettingContainer } from "../ui/SettingContainer";
 import { useSettings } from "../../hooks/useSettings";
@@ -39,14 +40,26 @@ export const ShowOverlay: React.FC<ShowOverlayProps> = React.memo(
         value: "top",
         label: t("settings.advanced.overlay.position.options.top"),
       },
+      // The notch form only exists on macOS.
+      ...(type() === "macos"
+        ? [
+            {
+              value: "notch",
+              label: t("settings.advanced.overlay.position.options.notch"),
+            },
+          ]
+        : []),
     ];
 
     const selectedStyle = (getSetting("overlay_style") ||
       "live") as OverlayStyle;
-    // Only "top" and "bottom" are selectable; anything else (empty, or a legacy
-    // "none" from before the position was retired) falls back to "bottom".
+    // Anything that is not a selectable position (empty, or a legacy "none"
+    // from before the position was retired) falls back to "bottom".
+    const storedPosition = getSetting("overlay_position");
     const selectedPosition: OverlayPosition =
-      getSetting("overlay_position") === "top" ? "top" : "bottom";
+      storedPosition === "top" || storedPosition === "notch"
+        ? storedPosition
+        : "bottom";
 
     return (
       <>
