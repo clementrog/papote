@@ -1,0 +1,5 @@
+/* What macOS shows on a French Mac when the app asks for a permission. Same keys as Info.plist */
+"NSMicrophoneUsageDescription" = "Écoute quand vous dictez. Votre voix est transformée en texte sur ce Mac et n’est jamais envoyée ailleurs";
+"NSSpeechRecognitionUsageDescription" = "Affiche, si vous l’activez, le texte en direct pendant que vous parlez, sans quitter ce Mac";
+"NSAudioCaptureUsageDescription" = "Écoute le niveau sonore du navigateur, sans jamais l’enregistrer, pour le mettre en pause quand vous dictez et ne le relancer que si la pause a marché";
+"NSAppleEventsUsageDescription" = "Met en pause Musique, Spotify ou VLC quand vous dictez, puis relance la lecture";

@@ -38,7 +38,9 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "files": {},
+      "files": {
+        "Resources/fr.lproj/InfoPlist.strings": "macos/fr.lproj/InfoPlist.strings"
+      },
       "hardenedRuntime": true,
       "minimumSystemVersion": "11.0",
       "signingIdentity": "-",
